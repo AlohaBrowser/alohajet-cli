@@ -12,8 +12,8 @@ import Testing
 // A loopback fixture exercises the real subprocess and SDK transports. Its responses
 // are synthetic; these tests do not launch the desktop app or use a user's browser.
 //
-// `.serialized` for the same reason as every other suite here: each case blocks its
-// thread in `waitUntilExit`.
+// `.serialized` for the same reason as every other suite here: each case runs the CLI
+// as a child process.
 @Suite("MCP relay lane", .serialized)
 struct MCPRelayLaneTests {
 
@@ -37,7 +37,7 @@ struct MCPRelayLaneTests {
     @Test("authenticated MCP frames relay without launching Chromium", arguments: [
         "legacy-default", "legacy-explicit", "modern",
     ])
-    func savedEntriesRelayFramesWithoutLaunchingChromium(_ mode: String) throws {
+    func savedEntriesRelayFramesWithoutLaunchingChromium(_ mode: String) async throws {
         let sandbox = try RelaySandbox()
         defer { sandbox.remove() }
         let stub = AgentStubServer(port: mode == "legacy-default" ? 8965 : 0,
@@ -54,8 +54,8 @@ struct MCPRelayLaneTests {
             #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
             #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fixture_tabs","arguments":{"action":"list"}}}"#,
         ]
-        let run = try runCLI(arguments, stdin: frames.joined(separator: "\n") + "\n",
-                             environment: environment, timeout: 30)
+        let run = try await runCLI(arguments, stdin: frames.joined(separator: "\n") + "\n",
+                                   environment: environment, timeout: 30)
 
         let chromiumWasLaunched = sandbox.chromiumWasLaunched
         #expect(!chromiumWasLaunched, "the relay attempted to launch Chromium")
@@ -64,7 +64,11 @@ struct MCPRelayLaneTests {
         let replies = try run.stdout.split(separator: "\n").map {
             try #require(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
         }
-        #expect(replies.compactMap { $0["id"] as? Int } == [0, 2, 3])
+        // Requests after the handshake go out together, so their answers come back in
+        // whichever order the browser finishes them.
+        #expect(replies.first?["id"] as? Int == 0)
+        #expect(Set(replies.compactMap { $0["id"] as? Int }) == [0, 2, 3])
+        #expect(replies.count == 3)
         #expect(replies.allSatisfy { $0["jsonrpc"] as? String == "2.0" && $0["error"] == nil })
         let initialized = try #require(replies.first?["result"] as? [String: Any])
         #expect((initialized["serverInfo"] as? [String: Any])?["name"] as? String == "relay-fixture")
@@ -87,9 +91,13 @@ struct MCPRelayLaneTests {
         #expect(requests.first?.mcpSession == nil)
         #expect(requests.dropFirst().allSatisfy { $0.mcpSession == AgentStubServer.mcpSession })
         #expect(requests.allSatisfy { $0.mcpProtocol?.isEmpty == false })
-        for (request, frame) in zip(requests, frames) {
-            let sent = try JSONSerialization.jsonObject(with: Data(request.body.utf8)) as? NSDictionary
-            let expected = try JSONSerialization.jsonObject(with: Data(frame.utf8)) as? NSDictionary
+        for frame in frames {
+            let expected = try #require(try JSONSerialization.jsonObject(with: Data(frame.utf8)) as? NSDictionary)
+            let request = requests.first {
+                (try? JSONSerialization.jsonObject(with: Data($0.body.utf8)) as? NSDictionary)?["method"]
+                    as? String == expected["method"] as? String
+            }
+            let sent = try request.map { try JSONSerialization.jsonObject(with: Data($0.body.utf8)) as? NSDictionary }
             #expect(sent == expected, "a relay request changed the client's frame")
         }
     }
@@ -101,20 +109,20 @@ struct MCPRelayLaneTests {
     /// Read off the binary, not off a listener: an e2e app running beside this suite owns
     /// 8865. `mcp-stdio` relays to `AlohaAppLauncher.defaultEndpoint`, the endpoint its help
     /// names — the `legacy-default` case above pins that it dials it.
-    @Test func theCLIOfAnE2EBuildRelaysToItsOwnAppsPort() throws {
+    @Test func theCLIOfAnE2EBuildRelaysToItsOwnAppsPort() async throws {
         let sandbox = try RelaySandbox()
         defer { sandbox.remove() }
         var environment = sandbox.environment
         for (suffix, endpoint) in [("e2e", "http://127.0.0.1:8865"), ("test", "http://127.0.0.1:8965")] {
             environment["ALOHA_BROWSER_APP"] = try sandbox.app(dataSuffix: suffix)
-            let run = try runCLI(["mcp-stdio", "--help"], environment: environment)
+            let run = try await runCLI(["mcp-stdio", "--help"], environment: environment)
             #expect(run.status == 0, "\(run.combined)")
             #expect(run.stdout.contains("Default endpoint: \(endpoint)."), "\(suffix): \(run.stdout)")
         }
     }
 
     @Test("an unauthorized relay never falls back to standalone MCP", arguments: ["mcp", "mcp-stdio"])
-    func authenticationFailureDoesNotServeStandaloneTools(_ command: String) throws {
+    func authenticationFailureDoesNotServeStandaloneTools(_ command: String) async throws {
         let sandbox = try RelaySandbox()
         defer { sandbox.remove() }
         let stub = AgentStubServer(mcpToken: sandbox.token)
@@ -122,7 +130,7 @@ struct MCPRelayLaneTests {
         defer { stub.stop() }
         var environment = sandbox.environment
         environment["ALOHAJET_AGENT_TOKEN"] = "incorrect-fixture-credential"
-        let run = try runCLI([command, "--endpoint", stub.url], stdin: Self.toolsCall,
+        let run = try await runCLI([command, "--endpoint", stub.url], stdin: Self.toolsCall,
                              environment: environment)
         #expect(run.status == 3, "\(run.combined)")
         #expect(run.stdout.isEmpty, "the relay answered with its own tools")
@@ -132,16 +140,18 @@ struct MCPRelayLaneTests {
         #expect(!chromiumWasLaunched)
     }
 
-    @Test func legacyHelpDocumentsTheDefaultAndCompatibilityScope() throws {
+    @Test func legacyHelpDocumentsTheDefaultAndCompatibilityScope() async throws {
         for flag in ["--help", "-h"] {
-            let run = try runCLI(["mcp-stdio", flag])
+            let run = try await runCLI(["mcp-stdio", flag])
             #expect(run.status == 0)
             #expect(run.stderr.isEmpty)
             #expect(run.stdout.contains("http://127.0.0.1:8765"))
             #expect(run.stdout.contains("mcp --endpoint"))
             #expect(run.stdout.contains("running"))
+            #expect(run.stdout.contains("cancelling in the browser"))
+            #expect(run.stdout.contains("signal"))
         }
-        let usage = try runCLI(["--help"])
+        let usage = try await runCLI(["--help"])
         #expect(usage.stdout.contains("mcp-stdio"))
     }
 
@@ -156,8 +166,8 @@ struct MCPRelayLaneTests {
     /// `--endpoint`, that same `--cdp 1` is never acted on at all: no browser is
     /// contacted, no tool runs in this process, and stdout stays EMPTY — the only thing
     /// that can ever appear on it is a frame the upstream server sent back.
-    @Test func theRelayServesNothingItselfAndContactsNoBrowser() throws {
-        let relay = try runCLI(
+    @Test func theRelayServesNothingItselfAndContactsNoBrowser() async throws {
+        let relay = try await runCLI(
             ["--cdp", "1", "mcp", "--endpoint", "http://127.0.0.1:1"],
             stdin: Self.toolsCall, environment: Self.pinnedToken, timeout: 60)
 
@@ -173,8 +183,8 @@ struct MCPRelayLaneTests {
     /// The other half of that differential, stated here rather than assumed: with no
     /// `--endpoint` the identical invocation IS this package's server, answering over its
     /// own tools.
-    @Test func withoutTheFlagTheServerLaneAnswersAsBefore() throws {
-        let server = try runCLI(
+    @Test func withoutTheFlagTheServerLaneAnswersAsBefore() async throws {
+        let server = try await runCLI(
             ["--cdp", "1", "mcp"],
             stdin: Self.toolsCall, environment: Self.pinnedToken, timeout: 90)
 
@@ -189,8 +199,8 @@ struct MCPRelayLaneTests {
     /// to avoid: the host believes it is driving the user's browser and nothing says
     /// otherwise. It is a usage error, and it names the flag.
     @Test(arguments: ["mcp", "mcp-stdio"])
-    func anEmptyEndpointIsAUsageErrorRatherThanTheOtherLane(_ command: String) throws {
-        let run = try runCLI([command, "--endpoint="], environment: Self.pinnedToken)
+    func anEmptyEndpointIsAUsageErrorRatherThanTheOtherLane(_ command: String) async throws {
+        let run = try await runCLI([command, "--endpoint="], environment: Self.pinnedToken)
         #expect(run.status == 2)
         #expect(run.stderr.contains("--endpoint"), "\(run.combined)")
         #expect(run.stdout.isEmpty, "a usage error reached the protocol channel: \(run.stdout)")
@@ -212,8 +222,8 @@ struct MCPRelayLaneTests {
         "http://127.0.0.1.evil.example:8765",
         "http://10.0.0.5:8765",
     ], ["mcp", "mcp-stdio"])
-    func nonLoopbackPlaintextIsRefused(_ endpoint: String, _ command: String) throws {
-        let run = try runCLI([command, "--endpoint", endpoint], environment: Self.pinnedToken)
+    func nonLoopbackPlaintextIsRefused(_ endpoint: String, _ command: String) async throws {
+        let run = try await runCLI([command, "--endpoint", endpoint], environment: Self.pinnedToken)
         #expect(run.status == 2, "\(endpoint) was not refused: \(run.combined)")
         #expect(run.stderr.contains("loopback"), "\(run.combined)")
         #expect(run.stdout.isEmpty)
@@ -225,8 +235,8 @@ struct MCPRelayLaneTests {
     @Test("an endpoint that is not an http(s) URL is a usage error", arguments: [
         "localhost:8765", "127.0.0.1:8765", "ws://127.0.0.1:8765", "not a url",
     ], ["mcp", "mcp-stdio"])
-    func aMalformedEndpointIsAUsageError(_ endpoint: String, _ command: String) throws {
-        let run = try runCLI([command, "--endpoint", endpoint], environment: Self.pinnedToken)
+    func aMalformedEndpointIsAUsageError(_ endpoint: String, _ command: String) async throws {
+        let run = try await runCLI([command, "--endpoint", endpoint], environment: Self.pinnedToken)
         #expect(run.status == 2, "\(endpoint) was accepted: \(run.combined)")
         #expect(run.stderr.contains("http(s) URL"), "\(run.combined)")
     }
@@ -237,8 +247,8 @@ struct MCPRelayLaneTests {
     /// RFC 2606, so this reaches DNS and nothing else: the endpoint is accepted (the run
     /// gets as far as the transport and fails there, 3) rather than refused as usage (2).
     @Test(arguments: ["mcp", "mcp-stdio"])
-    func aRemoteHttpsEndpointIsAllowed(_ command: String) throws {
-        let run = try runCLI(
+    func aRemoteHttpsEndpointIsAllowed(_ command: String) async throws {
+        let run = try await runCLI(
             [command, "--endpoint", "https://alohajet-no-such-host.invalid:8765"],
             stdin: Self.toolsCall, environment: Self.pinnedToken, timeout: 60)
         #expect(run.status == 3, "exited \(run.status): \(run.combined)")
@@ -251,8 +261,8 @@ struct MCPRelayLaneTests {
     /// token rather than as the rule it is — so the rule is stated once, on stderr,
     /// which is the only stream the JSON-RPC channel is not.
     @Test(arguments: ["mcp", "mcp-stdio"])
-    func aRemoteEndpointWithNoNamedTokenSaysSo(_ command: String) throws {
-        let run = try runCLI(
+    func aRemoteEndpointWithNoNamedTokenSaysSo(_ command: String) async throws {
+        let run = try await runCLI(
             [command, "--endpoint", "https://alohajet-no-such-host.invalid:8765"],
             stdin: Self.toolsCall, environment: ["ALOHAJET_AGENT_TOKEN": ""], timeout: 60)
         #expect(run.stderr.contains("ALOHAJET_AGENT_TOKEN"), "\(run.combined)")
@@ -263,27 +273,34 @@ struct MCPRelayLaneTests {
     /// slow to wake, a navigation that hangs — and the client's own deadline is the one
     /// that should end it. Under `URLSessionConfiguration.default`'s 60 s idle timer the
     /// relay instead dropped the WHOLE session, discarding work that had completed.
-    @Test func aCallSlowerThanTheDefaultTimeoutDoesNotEndTheSession() throws {
+    ///
+    /// stdin stays open until the answer is in: closed, it would end the call two seconds
+    /// later, and the test would pass without the call ever outliving the timer.
+    @Test func aCallSlowerThanTheDefaultTimeoutDoesNotEndTheSession() async throws {
         let stub = AgentStubServer(hold: 62)
         try stub.start()
         defer { stub.stop() }
+        let relay = try RelaySession(endpoint: stub.url, environment: Self.pinnedToken)
+        defer { relay.finish() }
 
-        let run = try runCLI(
-            ["mcp", "--endpoint", stub.url],
-            stdin: Self.toolsCall, environment: Self.pinnedToken, timeout: 180)
-
-        #expect(run.status == 0, "exited \(run.status): \(run.combined)")
-        #expect(!run.stderr.contains("timed out"), "\(run.combined)")
+        relay.send(Self.toolsCall.trimmingCharacters(in: .newlines))
+        let answer = await relay.reply(1, within: 180)
+        #expect(answer?["result"] != nil, "no answer to the slow call: \(relay.stderr)")
+        relay.closeInput()
+        #expect(await relay.exitStatus(within: 10) == 0, "\(relay.stderr)")
+        #expect(!relay.stderr.contains("timed out"), "\(relay.stderr)")
     }
 
     /// The relay is the only reason a Claude Desktop user has a working entry at all, so
     /// its shape has to be discoverable from the CLI itself.
-    @Test func theHelpPageDocumentsBothLanes() throws {
-        let run = try runCLI(["mcp", "--help"])
+    @Test func theHelpPageDocumentsBothLanes() async throws {
+        let run = try await runCLI(["mcp", "--help"])
         #expect(run.status == 0)
         #expect(run.stdout.contains("--endpoint"))
         #expect(run.stdout.contains("Claude Desktop"))
         #expect(run.stdout.contains("https"))
+        #expect(run.stdout.contains("cancelling in the browser"))
+        #expect(run.stdout.contains("signal"))
     }
 }
 
