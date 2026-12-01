@@ -198,6 +198,8 @@ public struct AlohaAppLauncher: Sendable {
         // nor close. A launch that ended up windowed is neither, and the usual way it
         // happens is a person clicking it — so it is left running. So is one that is not
         // responding: what holds it may be a prompt on screen that only the user can answer.
+        // That one has no window, so the run says it is still there and how to stop it:
+        // no `alohajet` command can (a blocked main thread answers no `/quit` either).
         var endedUpWindowed = false
         var notResponding = false
         defer {
@@ -206,6 +208,10 @@ public struct AlohaAppLauncher: Sendable {
                 if !reachable, !endedUpWindowed, !notResponding, !launched.isEmpty {
                     terminate(launched)
                     log("stopped the headless instance this run launched")
+                } else if notResponding {
+                    let pids = launched.sorted().map(String.init).joined(separator: " ")
+                    log("the headless instance this run launched is still running, with no window — "
+                        + (pids.isEmpty ? "stop it in Activity Monitor" : "stop it with: kill \(pids)"))
                 }
             }
         }
