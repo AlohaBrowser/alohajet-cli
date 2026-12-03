@@ -30,7 +30,7 @@ nonisolated final class RelaySession: @unchecked Sendable {
          environment overlay: [String: String] = ["ALOHAJET_AGENT_TOKEN": "test-token"]) throws {
         // A write to a relay that has already exited must fail with EPIPE, not kill the test.
         signal(SIGPIPE, SIG_IGN)
-        let binary = try #require(alohajetBinary, "alohajet binary not found next to the test runner")
+        let binary = try alohajetBinary.get()
         sandbox = FileManager.default.temporaryDirectory
             .appendingPathComponent("alohajet-relay-session-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
@@ -43,6 +43,9 @@ nonisolated final class RelaySession: @unchecked Sendable {
         process.arguments = ["mcp", "--endpoint", endpoint]
         var environment = ProcessInfo.processInfo.environment
         environment["TMPDIR"] = sandbox.path
+        // A home of its own, as `runCLI` gives it.
+        environment["HOME"] = sandbox.path
+        environment["CFFIXED_USER_HOME"] = sandbox.path
         environment.merge(overlay) { _, override in override }
         process.environment = environment
         process.standardInput = input

@@ -20,12 +20,17 @@ import Testing
 // assertion below is the EXIT — status and wall clock — with the browser and profile
 // checks kept, and it is run for both endings a host can produce: a signal, and EOF.
 
-/// `true` when the tools/call answered with the launcher's "no browser" refusal rather
-/// than a tab. The suite skips on that unless CI demands a browser, matching
-/// `RealBrowserE2ETests`.
+/// The browser this suite runs: `ALOHAJET_BROWSER`, else a system Chrome. Without one the suite
+/// is skipped, as `RealBrowserE2ETests` is — otherwise the CLI downloads Chrome for Testing
+/// inside the 90 s answer budget below, once per case, into each case's throwaway home (196 MB
+/// on linux-arm64, which outlasts that budget). `ALOHAJET_REQUIRE_BROWSER=1` runs it anyway,
+/// and then a browser that does not come up is a failure.
+private nonisolated let browserExecutable = ProcessInfo.processInfo.environment["ALOHAJET_BROWSER"] ?? ChromeLauncher.defaultExecutablePath
+private nonisolated let browserIsAvailable = ChromeLauncher(executablePath: browserExecutable).isAvailable
 private nonisolated let browserIsRequired = ProcessInfo.processInfo.environment["ALOHAJET_REQUIRE_BROWSER"] == "1"
 
-@Suite("mcp signal teardown", .serialized)
+@Suite("mcp signal teardown", .serialized,
+       .enabled(if: browserIsAvailable || browserIsRequired, Comment(rawValue: "no browser at \(browserExecutable)")))
 struct MCPSignalTeardownTests {
 
     @Test func sigtermExitsAndTakesTheBrowserWithIt() async throws {
@@ -54,7 +59,7 @@ struct MCPSignalTeardownTests {
         // not compile on Linux until now and so these tests had never once run there.
         signal(SIGPIPE, SIG_IGN)
 
-        let binary = try #require(alohajetBinary, "alohajet binary not found next to the test runner")
+        let binary = try alohajetBinary.get()
         let sandbox = FileManager.default.temporaryDirectory
             .appendingPathComponent("alohajet-mcp-signal-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true,
@@ -112,12 +117,17 @@ struct MCPSignalTeardownTests {
             }
         }
         environment["TMPDIR"] = browserTemp.path
+        // A home of its own (see `runCLI`): with the real one the CLI kept its HTTP storage
+        // in the user's `~/Library/HTTPStorages/alohajet` (measured).
+        let home = sandbox.appendingPathComponent("home", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        environment["HOME"] = home.path
+        environment["CFFIXED_USER_HOME"] = home.path
         for key in ["BASH_ENV", "ENV", "ZDOTDIR"] { environment.removeValue(forKey: key) }
         // exec preserves the actual browser PID/signals. Redirect at its owned launch
         // boundary so production cleanup cannot unlink the sole diagnostic copy.
         // The fixture opens only about:blank, with a throwaway profile.
-        let browserExecutable = environment["ALOHAJET_BROWSER"] ?? ChromeLauncher.defaultExecutablePath
-        if ChromeLauncher(executablePath: browserExecutable).isAvailable {
+        if browserIsAvailable {
             let wrapper = sandbox.appendingPathComponent("chrome-with-diagnostics")
             func quoted(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'" }
             let script = "#!/bin/sh\numask 077\nprintf '%s\\n' \"$$\" > \(quoted(browserPID.path))\nexec \(quoted(browserExecutable)) \"$@\" 2> \(quoted(browserStderr.path))\n"
@@ -165,11 +175,11 @@ struct MCPSignalTeardownTests {
         send(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"manage_tabs","arguments":{"action":"open","url":"about:blank"}}}"#)
         let answer = try #require(await reader.line(within: 90), "no answer to tools/call")
         phase("tools-call-received")
+        // Not a skip: without a browser the suite is skipped above, by the trait.
         if answer.contains("Could not reach a browser") {
             process.terminate()
             _ = await exited(process, within: 10)
-            #expect(browserIsRequired == false,
-                    "ALOHAJET_REQUIRE_BROWSER is set, so a missing browser is a failure: \(answer)")
+            Issue.record("no browser came up: \(answer)")
             return
         }
 

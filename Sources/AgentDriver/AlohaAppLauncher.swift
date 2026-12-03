@@ -44,6 +44,9 @@ public enum AlohaAppLaunchError: Error, Equatable, CustomStringConvertible {
     /// The app is up but its automation server is not answering, and no launch can
     /// change that.
     case automationOff
+    /// The automation port took the connection but no answer came in time: the app is up
+    /// and its main thread is not serving, e.g. it is waiting on a macOS permission prompt.
+    case notResponding(endpoint: String)
 
     public var description: String {
         switch self {
@@ -70,6 +73,11 @@ public enum AlohaAppLaunchError: Error, Equatable, CustomStringConvertible {
             return """
                 the browser is running but its automation server is off: turn it on in \
                 Settings → AlohaJet ("Allow CLI and MCP clients").
+                """
+        case let .notResponding(endpoint):
+            return """
+                the browser at \(endpoint) took the connection but is not responding — it may \
+                be waiting on a macOS permission prompt: check the screen.
                 """
         }
     }
@@ -99,8 +107,9 @@ public nonisolated struct AlohaAppState: Sendable, Equatable {
 /// which is what puts the prompt, the tool trace and the answer in its own AI pane.
 public struct AlohaAppLauncher: Sendable {
     /// Is the automation server at this endpoint answering, and in what window mode?
-    /// Injected so the tests are hermetic; production is ``liveProbe``.
-    public typealias Probe = @Sendable (URL) async -> AlohaAppState?
+    /// Throws ``AlohaAppLaunchError/notResponding(endpoint:)`` for a listener that never
+    /// answers. Injected so the tests are hermetic; production is ``liveProbe``.
+    public typealias Probe = @Sendable (URL) async throws -> AlohaAppState?
     /// Hands a URL to LaunchServices. Injected for the same reason; production is
     /// ``liveOpen``.
     public typealias Opener = @Sendable (_ url: String, _ headless: Bool) throws -> Void
@@ -110,12 +119,14 @@ public struct AlohaAppLauncher: Sendable {
     /// Production is ``liveTerminate``.
     public typealias Terminator = @Sendable (Set<Int32>) -> Void
 
-    /// The URL the app recognizes.
-    public nonisolated static let attachURL = "alohajet://attach"
+    /// The URL the app recognizes: `attach` under the CLI scheme of the app it is for
+    /// (``HostAppIdentity/cliScheme``), `alohajet://attach` for a shipped one.
+    public nonisolated static let attachURL = "\(HostAppIdentity.cliScheme)://attach"
 
-    /// The one fixed port the app's `AutomationServer` binds; it is not configurable on
-    /// either side, so a different port is a different server.
-    public nonisolated static let defaultPort = 8765
+    /// The one fixed port the app's `AutomationServer` binds: 8765 for a shipped app, its
+    /// identity's for one with a data suffix (``HostAppIdentity/port(_:suffix:)``: 8865 for
+    /// jet-e2e). Not configurable on either side, so a different port is a different server.
+    public nonisolated static let defaultPort = HostAppIdentity.port(8765)
     /// What `-p --endpoint` defaults to. The binary ships inside the app it drives, so
     /// the loopback server beside it is the common case and the flag is the exception.
     public nonisolated static let defaultEndpoint = "http://127.0.0.1:\(defaultPort)"
@@ -185,20 +196,28 @@ public struct AlohaAppLauncher: Sendable {
         var reachable = false
         // The cleanup below exists for an INVISIBLE process the user can neither see
         // nor close. A launch that ended up windowed is neither, and the usual way it
-        // happens is a person clicking it — so it is left running.
+        // happens is a person clicking it — so it is left running. So is one that is not
+        // responding: what holds it may be a prompt on screen that only the user can answer.
+        // That one has no window, so the run says it is still there and how to stop it:
+        // no `alohajet` command can (a blocked main thread answers no `/quit` either).
         var endedUpWindowed = false
+        var notResponding = false
         defer {
             if launchedHeadless {
                 clearLaunchToken()
-                if !reachable, !endedUpWindowed, !launched.isEmpty {
+                if !reachable, !endedUpWindowed, !notResponding, !launched.isEmpty {
                     terminate(launched)
                     log("stopped the headless instance this run launched")
+                } else if notResponding {
+                    let pids = launched.sorted().map(String.init).joined(separator: " ")
+                    log("the headless instance this run launched is still running, with no window — "
+                        + (pids.isEmpty ? "stop it in Activity Monitor" : "stop it with: kill \(pids)"))
                 }
             }
         }
 
         if headless {
-            if let state = await probe(endpoint) {
+            if let state = try await probe(endpoint) {
                 try Self.requireWindowMode(state, headless: true)
             } else {
                 guard instances().isEmpty else { throw AlohaAppLaunchError.automationOff }
@@ -218,7 +237,9 @@ public struct AlohaAppLauncher: Sendable {
         if launchedHeadless { launched = instances() }
 
         for attempt in 0..<attempts {
-            if let state = await probe(endpoint) {
+            let state: AlohaAppState?
+            do { state = try await probe(endpoint) } catch { notResponding = true; throw error }
+            if let state {
                 do {
                     try Self.requireWindowMode(state, headless: headless)
                 } catch {
@@ -277,10 +298,12 @@ public struct AlohaAppLauncher: Sendable {
     /// saying why. This file exists only between `open` and the app reading it.
     ///
     /// It is the ONE thing this package writes into `~/.alohajet`, the app's own home:
-    /// the path is not a choice, it is the handshake the app defines.
+    /// the path is not a choice, it is the handshake the app defines. An app with an
+    /// identity of its own has its own home (``HostAppIdentity/name(_:suffix:)``).
     public nonisolated static var headlessLaunchTokenPath: String {
-        (FileManager.default.homeDirectoryForCurrentUser.path as NSString)
-            .appendingPathComponent(".alohajet/headless-launch")
+        ((FileManager.default.homeDirectoryForCurrentUser.path as NSString)
+            .appendingPathComponent(HostAppIdentity.name(".alohajet")) as NSString)
+            .appendingPathComponent("headless-launch")
     }
 
     private func writeLaunchToken() {
@@ -297,21 +320,29 @@ public struct AlohaAppLauncher: Sendable {
     // MARK: - The readiness probe
 
     /// The production probe: one real `GET /state`.
-    public static let liveProbe: Probe = { await probe(endpoint: $0) }
+    public static let liveProbe: Probe = { try await probe(endpoint: $0) }
 
     /// One `GET /state` against the automation server, through the SAME transport the
     /// driver uses — so the same bearer token is presented and a rotation is picked up.
     /// Only a 200 counts: a 401 means the listener is up but this CLI cannot drive it,
     /// and reporting "ready" then would just move the failure one step later. `nil` is
     /// "not reachable"; a 200 whose body carries neither boolean is reachable with an
-    /// UNKNOWN state, never an assumed one.
+    /// UNKNOWN state, never an assumed one. A request that timed out is neither: on
+    /// loopback a server that is not there refuses at once, so the app took the
+    /// connection and never answered.
     static func probe(
         endpoint: URL,
         transport: RemoteAutomationDriver.Transport = RemoteAutomationDriver.liveTransport
-    ) async -> AlohaAppState? {
-        guard let response = try? await transport("GET", endpoint.appendingPathComponent("state"), nil),
-              response.statusCode == 200
-        else { return nil }
+    ) async throws -> AlohaAppState? {
+        let response: RemoteAutomationHTTPResponse
+        do {
+            response = try await transport("GET", endpoint.appendingPathComponent("state"), nil)
+        } catch let error as URLError where error.code == .timedOut {
+            throw AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString)
+        } catch {
+            return nil
+        }
+        guard response.statusCode == 200 else { return nil }
         let object = (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any]
         return AlohaAppState(
             headless: object?["headless"] as? Bool,

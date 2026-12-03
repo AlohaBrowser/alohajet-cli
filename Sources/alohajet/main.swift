@@ -1,4 +1,5 @@
 import Foundation
+import AgentDriver
 import BrowserTools
 import ToolABI
 
@@ -179,7 +180,7 @@ let commandHelp: [String: String] = [
         alohajet mcp-stdio [--endpoint <url>]
           Compatibility command for saved desktop MCP entries. Relay stdio to the
           running Aloha browser's MCP server; no tools are served by this process.
-          Default endpoint: http://127.0.0.1:8765. An explicit --endpoint follows
+          Default endpoint: \(AlohaAppLauncher.defaultEndpoint). An explicit --endpoint follows
           the same validation and token rules as mcp --endpoint <url>.
           Keep Aloha running; this command launches no app or Chromium.
           Ends when stdin does, once every request read is answered or 2 s
@@ -201,7 +202,7 @@ AGENT
   --resume <chat-id>      continue that chat (-p prints its id on stderr)
   --continue              continue the last -p chat (default: a new one)
   --headless              run the app with no window (refused if it has one)
-  --endpoint <url>        agent server (default http://127.0.0.1:8765, the
+  --endpoint <url>        agent server (default \(AlohaAppLauncher.defaultEndpoint), the
                           local app, launched if needed); http to this machine,
                           https anywhere, and no token leaves this machine
                           unless ALOHAJET_AGENT_TOKEN names one
@@ -240,7 +241,7 @@ ENVIRONMENT
                           token file, sent to loopback endpoints only)
   ALOHAJET_BROWSER        Chromium to launch (default: Chrome, else a download)
   ALOHA_BROWSER_APP       the Aloha .app to launch
-  ALOHA_CDP_PORT          the Aloha browser's CDP port (default 9222)
+  ALOHA_CDP_PORT          the Aloha browser's CDP port (default \(HostAppIdentity.port(AlohaBrowser.defaultPort)))
   ALOHAJET_NETWORK_LOG    log tabs' requests to this dir; responses unmasked
   ALOHAJET_DEBUG          log protocol chatter to stderr
 
@@ -306,9 +307,11 @@ struct LaneState: Codable, Equatable {
 }
 
 /// `<tmp>/alohajet-<uid>/`: per-user (a shared `/tmp` must not hand one user's debug
-/// port to another) and cleared on reboot, like the browser it describes.
+/// port to another) and cleared on reboot, like the browser it describes. The CLI of an
+/// app with an identity of its own (``HostAppIdentity``, the desktop's jet-e2e) keeps
+/// `alohajet-<suffix>-<uid>/`: its lanes and browser are never the user's AlohaJet CLI's.
 let sharedStateDirectory = temporaryDirectory
-    .appendingPathComponent("alohajet-\(getuid())", isDirectory: true).path
+    .appendingPathComponent("\(HostAppIdentity.name("alohajet"))-\(getuid())", isDirectory: true).path
 let sharedStatePath = (sharedStateDirectory as NSString).appendingPathComponent("browser.json")
 
 var laneKey: String?
@@ -343,19 +346,23 @@ func laneKeyFor(_ args: Args) -> String? {
 
 /// The Chromium the launch lanes run: `ALOHAJET_BROWSER` when set, else a system Chrome,
 /// else a Chrome for Testing build downloaded once and cached. The download is the last
-/// resort and it is announced, because it is ~150 MB the user did not ask for.
+/// resort and it is announced, because it is ~150 MB the user did not ask for. Where Chrome
+/// for Testing has no build (Windows on ARM) nothing is downloaded: a Chromium installed here
+/// (`CHROME_PATH`, else `chromium` on `PATH`, else the system Chrome), or an error that says
+/// how to name one.
 func provisionedExecutablePath() async throws -> String {
     let provisioner = try ChromiumProvisioner(
-        browserPath: ProcessInfo.processInfo.environment["ALOHAJET_BROWSER"])
+        browserPath: ProcessInfo.processInfo.environment["ALOHAJET_BROWSER"],
+        cacheRoot: ChromiumProvisioner.defaultCacheRoot(appDirectory: HostAppIdentity.name("AlohaJet")))
     let manager = FileManager.default
-    let willDownload = !(provisioner.browserPath.map(manager.isExecutableFile(atPath:)) ?? false)
-        && !manager.isExecutableFile(atPath: provisioner.stagedExecutablePath())
-        && !manager.isExecutableFile(atPath: provisioner.systemDefaultPath)
-    if willDownload {
+    if let stagedRoot = provisioner.stagedRootDir(), let staged = provisioner.stagedExecutablePath(),
+       !(provisioner.browserPath.map(manager.isExecutableFile(atPath:)) ?? false),
+       !manager.isExecutableFile(atPath: staged),
+       !manager.isExecutableFile(atPath: provisioner.systemDefaultPath) {
         writeToStandardError("""
             alohajet: no browser found at \(provisioner.systemDefaultPath) — downloading \
             Chrome for Testing \(provisioner.buildTable.version) once into \
-            \(provisioner.stagedRootDir()). Set ALOHAJET_BROWSER to use your own.\n
+            \(stagedRoot). Set ALOHAJET_BROWSER to use your own.\n
             """)
     }
     return try await provisioner.resolveExecutablePath()
@@ -432,7 +439,8 @@ func connect(_ args: Args) async throws -> BrowserToolSession {
                 code: exitUsage)
         }
         do {
-            let url = try await AlohaBrowser().endpoint()
+            let url = try await AlohaBrowser().endpoint(
+                port: AlohaBrowser.port(fallback: HostAppIdentity.port(AlohaBrowser.defaultPort)))
             return adopt(try await attach(url.absoluteString))
         } catch let error as AlohaBrowserError {
             throw CLIError(message: error.description, code: exitUnreachable)
