@@ -504,14 +504,33 @@ struct AlohaAppLauncherTests {
         probe.notResponding = true
         let processes = ProcessSpy()
         processes.launches = [777]
+        var log: [String] = []
 
         await #expect(throws: AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString)) {
             try await launcher(open: OpenSpy(), probe: probe, processes: processes)
-                .ensureRunning(endpoint: endpoint, headless: true) { _ in }
+                .ensureRunning(endpoint: endpoint, headless: true) { log.append($0) }
         }
         #expect(probe.calls == 3, "the first silent answer ends the wait")
         #expect(processes.terminated.isEmpty)
         #expect(processes.running == [777])
+        // An invisible process is still running, so the run says so, and how to stop it.
+        #expect(log.last == """
+            the headless instance this run launched is still running, with no window — \
+            stop it with: kill 777
+            """)
+
+        // A pid this CLI cannot name is still a running instance worth a word.
+        let unnamed = ProbeSpy(nilAnswers: 1)
+        unnamed.notResponding = true
+        var unnamedLog: [String] = []
+        await #expect(throws: AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString)) {
+            try await launcher(open: OpenSpy(), probe: unnamed)
+                .ensureRunning(endpoint: endpoint, headless: true) { unnamedLog.append($0) }
+        }
+        #expect(unnamedLog.last == """
+            the headless instance this run launched is still running, with no window — \
+            stop it in Activity Monitor
+            """)
     }
 
     // A launch that ended up WINDOWED is never stopped, whoever gave it the window: the
