@@ -29,17 +29,20 @@ struct AlohaAppLauncherTests {
     }
 
     /// Answers `nil` for the first `nilAnswers` probes, then `state` forever — a cold
-    /// start: connection refused until the listener binds.
+    /// start: connection refused until the listener binds. With `notResponding`, a bound
+    /// listener takes the connection and never answers instead.
     nonisolated final class ProbeSpy: @unchecked Sendable {
         private(set) var calls = 0
         var nilAnswers: Int
         var alwaysNil = false
+        var notResponding = false
         var state = AlohaAppState(headless: false, visibleWindow: true)
         init(nilAnswers: Int = 0) { self.nilAnswers = nilAnswers }
-        func probe(_ url: URL) async -> AlohaAppState? {
+        func probe(_ url: URL) async throws -> AlohaAppState? {
             calls += 1
-            if alwaysNil { return nil }
-            return calls > nilAnswers ? state : nil
+            if alwaysNil || calls <= nilAnswers { return nil }
+            if notResponding { throw AlohaAppLaunchError.notResponding(endpoint: url.absoluteString) }
+            return state
         }
     }
 
@@ -62,7 +65,7 @@ struct AlohaAppLauncherTests {
         tokenPath: String = AlohaAppLauncherTests.scratchTokenPath()
     ) -> AlohaAppLauncher {
         AlohaAppLauncher(
-            probe: { await probe.probe($0) },
+            probe: { try await probe.probe($0) },
             open: { try open.open($0, $1); processes.didOpen() },
             instances: { processes.running },
             terminate: { processes.terminate($0) },
@@ -286,7 +289,7 @@ struct AlohaAppLauncherTests {
     // MARK: - The readiness probe
 
     @Test("the probe reads GET /state over the driver's own (token-carrying) transport")
-    func probeReadsState() async {
+    func probeReadsState() async throws {
         nonisolated final class Recorder: @unchecked Sendable {
             var requests: [String] = []
         }
@@ -301,7 +304,7 @@ struct AlohaAppLauncherTests {
         }
 
         let recorder = Recorder()
-        let state = await AlohaAppLauncher.probe(
+        let state = try await AlohaAppLauncher.probe(
             endpoint: endpoint,
             transport: transport(
                 status: 200, body: #"{"headless":true,"visibleWindow":false}"#, into: recorder))
@@ -309,16 +312,22 @@ struct AlohaAppLauncherTests {
         #expect(recorder.requests == ["GET http://127.0.0.1:8965/state"])
 
         // Reachable, but the body says nothing about the launch mode: absent, not guessed.
-        #expect(await AlohaAppLauncher.probe(
+        #expect(try await AlohaAppLauncher.probe(
             endpoint: endpoint, transport: transport(status: 200, body: "not json", into: Recorder()))
             == AlohaAppState(headless: nil, visibleWindow: nil))
 
         // A 401 is a listener this CLI cannot drive, and a refused socket is no listener
         // at all: both are "not reachable", never a ready report that fails one step later.
-        #expect(await AlohaAppLauncher.probe(
+        #expect(try await AlohaAppLauncher.probe(
             endpoint: endpoint, transport: transport(status: 401, into: Recorder())) == nil)
-        #expect(await AlohaAppLauncher.probe(
+        #expect(try await AlohaAppLauncher.probe(
             endpoint: endpoint, transport: transport(status: nil, into: Recorder())) == nil)
+
+        // A timeout is the third answer: the port took the connection and nothing came back.
+        let silent: RemoteAutomationDriver.Transport = { _, _, _ in throw URLError(.timedOut) }
+        await #expect(throws: AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString)) {
+            try await AlohaAppLauncher.probe(endpoint: endpoint, transport: silent)
+        }
     }
 
     // MARK: - The identity of the app the CLI ships in
@@ -408,7 +417,7 @@ struct AlohaAppLauncherTests {
         let probe = ProbeSpy(nilAnswers: 1)
         probe.state = AlohaAppState(headless: true, visibleWindow: false)
         let subject = AlohaAppLauncher(
-            probe: { await probe.probe($0) },
+            probe: { try await probe.probe($0) },
             open: { _, _ in observed.presentAtOpen = FileManager.default.fileExists(atPath: path) },
             instances: { [] }, terminate: { _ in },
             pollInterval: .zero, attempts: 5, launchTokenPath: path)
@@ -461,6 +470,48 @@ struct AlohaAppLauncherTests {
         #expect(open.opened.isEmpty, "nothing was launched")
         #expect(processes.terminated.isEmpty, "this run did not start that instance")
         #expect(AlohaAppLaunchError.automationOff.description.contains("Settings"))
+    }
+
+    // The listener took the connection, so the server is on: saying it is off would send the
+    // user to a toggle that is already set, past the prompt that is actually holding the app.
+    @Test("--headless against a running app that never answers says it is not responding, not off")
+    func headlessReportsARunningAppThatDoesNotAnswer() async throws {
+        let open = OpenSpy()
+        let probe = ProbeSpy()
+        probe.notResponding = true
+        let processes = ProcessSpy()
+        processes.running = [4242]
+
+        await #expect(throws: AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString)) {
+            try await launcher(open: open, probe: probe, processes: processes)
+                .ensureRunning(endpoint: endpoint, headless: true) { _ in }
+        }
+        #expect(open.opened.isEmpty, "nothing was launched")
+        #expect(processes.terminated.isEmpty)
+
+        let message = AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString).description
+        #expect(message.contains("http://127.0.0.1:8965"))
+        #expect(message.contains("not responding"))
+        #expect(message.contains("permission prompt"))
+        #expect(message.contains("check the screen"))
+        #expect(!message.contains("automation server is off"))
+    }
+
+    // What holds it may be waiting on the user at the screen, so it is not this run's to stop.
+    @Test("a headless launch that stops answering is reported as not responding and left running")
+    func headlessLaunchThatDoesNotAnswerIsLeftRunning() async throws {
+        let probe = ProbeSpy(nilAnswers: 2)
+        probe.notResponding = true
+        let processes = ProcessSpy()
+        processes.launches = [777]
+
+        await #expect(throws: AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString)) {
+            try await launcher(open: OpenSpy(), probe: probe, processes: processes)
+                .ensureRunning(endpoint: endpoint, headless: true) { _ in }
+        }
+        #expect(probe.calls == 3, "the first silent answer ends the wait")
+        #expect(processes.terminated.isEmpty)
+        #expect(processes.running == [777])
     }
 
     // A launch that ended up WINDOWED is never stopped, whoever gave it the window: the
