@@ -29,17 +29,20 @@ struct AlohaAppLauncherTests {
     }
 
     /// Answers `nil` for the first `nilAnswers` probes, then `state` forever — a cold
-    /// start: connection refused until the listener binds.
+    /// start: connection refused until the listener binds. With `notResponding`, a bound
+    /// listener takes the connection and never answers instead.
     nonisolated final class ProbeSpy: @unchecked Sendable {
         private(set) var calls = 0
         var nilAnswers: Int
         var alwaysNil = false
+        var notResponding = false
         var state = AlohaAppState(headless: false, visibleWindow: true)
         init(nilAnswers: Int = 0) { self.nilAnswers = nilAnswers }
-        func probe(_ url: URL) async -> AlohaAppState? {
+        func probe(_ url: URL) async throws -> AlohaAppState? {
             calls += 1
-            if alwaysNil { return nil }
-            return calls > nilAnswers ? state : nil
+            if alwaysNil || calls <= nilAnswers { return nil }
+            if notResponding { throw AlohaAppLaunchError.notResponding(endpoint: url.absoluteString) }
+            return state
         }
     }
 
@@ -62,7 +65,7 @@ struct AlohaAppLauncherTests {
         tokenPath: String = AlohaAppLauncherTests.scratchTokenPath()
     ) -> AlohaAppLauncher {
         AlohaAppLauncher(
-            probe: { await probe.probe($0) },
+            probe: { try await probe.probe($0) },
             open: { try open.open($0, $1); processes.didOpen() },
             instances: { processes.running },
             terminate: { processes.terminate($0) },
@@ -244,7 +247,7 @@ struct AlohaAppLauncherTests {
 
         let message = AlohaAppLaunchError
             .notReachable(endpoint: endpoint.absoluteString, seconds: 30).description
-        #expect(message.contains("http://127.0.0.1:8765"))
+        #expect(message.contains("http://127.0.0.1:8965"))
         #expect(message.contains("after 30s"))
         #expect(message.contains("Settings"))
     }
@@ -256,12 +259,14 @@ struct AlohaAppLauncherTests {
     // pay a 30s wait for an app that was never going to serve it.
     @Test("only the local app's own endpoint is launched; anything else is left alone")
     func onlyTheLocalAppIsLaunched() async throws {
-        #expect(AlohaAppLauncher.defaultEndpoint == "http://127.0.0.1:8765")
+        // A test process is the test identity: its app's port is 8965, not the shipped 8765.
+        #expect(AlohaAppLauncher.defaultEndpoint == "http://127.0.0.1:8965")
         #expect(AlohaAppLauncher.servesLocalApp(endpoint))
-        #expect(AlohaAppLauncher.servesLocalApp(URL(string: "http://localhost:8765")!))
-        #expect(AlohaAppLauncher.servesLocalApp(URL(string: "http://[::1]:8765")!))
+        #expect(AlohaAppLauncher.servesLocalApp(URL(string: "http://localhost:8965")!))
+        #expect(AlohaAppLauncher.servesLocalApp(URL(string: "http://[::1]:8965")!))
+        #expect(!AlohaAppLauncher.servesLocalApp(URL(string: "http://127.0.0.1:8765")!), "the user's AlohaJet's")
         #expect(!AlohaAppLauncher.servesLocalApp(URL(string: "http://127.0.0.1:49152")!))
-        #expect(!AlohaAppLauncher.servesLocalApp(URL(string: "https://agents.example.com:8765")!))
+        #expect(!AlohaAppLauncher.servesLocalApp(URL(string: "https://agents.example.com:8965")!))
 
         let open = OpenSpy()
         let probe = ProbeSpy()
@@ -284,7 +289,7 @@ struct AlohaAppLauncherTests {
     // MARK: - The readiness probe
 
     @Test("the probe reads GET /state over the driver's own (token-carrying) transport")
-    func probeReadsState() async {
+    func probeReadsState() async throws {
         nonisolated final class Recorder: @unchecked Sendable {
             var requests: [String] = []
         }
@@ -299,24 +304,103 @@ struct AlohaAppLauncherTests {
         }
 
         let recorder = Recorder()
-        let state = await AlohaAppLauncher.probe(
+        let state = try await AlohaAppLauncher.probe(
             endpoint: endpoint,
             transport: transport(
                 status: 200, body: #"{"headless":true,"visibleWindow":false}"#, into: recorder))
         #expect(state == AlohaAppState(headless: true, visibleWindow: false))
-        #expect(recorder.requests == ["GET http://127.0.0.1:8765/state"])
+        #expect(recorder.requests == ["GET http://127.0.0.1:8965/state"])
 
         // Reachable, but the body says nothing about the launch mode: absent, not guessed.
-        #expect(await AlohaAppLauncher.probe(
+        #expect(try await AlohaAppLauncher.probe(
             endpoint: endpoint, transport: transport(status: 200, body: "not json", into: Recorder()))
             == AlohaAppState(headless: nil, visibleWindow: nil))
 
         // A 401 is a listener this CLI cannot drive, and a refused socket is no listener
         // at all: both are "not reachable", never a ready report that fails one step later.
-        #expect(await AlohaAppLauncher.probe(
+        #expect(try await AlohaAppLauncher.probe(
             endpoint: endpoint, transport: transport(status: 401, into: Recorder())) == nil)
-        #expect(await AlohaAppLauncher.probe(
+        #expect(try await AlohaAppLauncher.probe(
             endpoint: endpoint, transport: transport(status: nil, into: Recorder())) == nil)
+
+        // A timeout is the third answer: the port took the connection and nothing came back.
+        let silent: RemoteAutomationDriver.Transport = { _, _, _ in throw URLError(.timedOut) }
+        await #expect(throws: AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString)) {
+            try await AlohaAppLauncher.probe(endpoint: endpoint, transport: silent)
+        }
+    }
+
+    // MARK: - The identity of the app the CLI ships in
+
+    /// A build with an identity of its own (desktop `jet-e2e`) is attached through its own
+    /// scheme and keeps its own home and token directory; a shipped one, or no app at all,
+    /// keeps `alohajet` and the shipped names.
+    @Test("the app's Info.plist names the attach scheme and the data suffix")
+    func hostAppIdentityFromInfoPlist() throws {
+        let app = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HostAppIdentity-\(UUID().uuidString)/X.app")
+        try FileManager.default.createDirectory(
+            at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: app.deletingLastPathComponent()) }
+        func write(_ plist: [String: Any]) throws {
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        }
+        let urlTypes: (String) -> [[String: Any]] = { cli in [
+            ["CFBundleURLName": "com.alohabrowser.deeplink", "CFBundleURLSchemes": ["deeplink-first"]],
+            ["CFBundleURLName": "com.alohabrowser.cli", "CFBundleURLSchemes": [cli]],
+        ] }
+
+        try write(["CFBundleURLTypes": urlTypes("alohajet-e2e"), "AlohaDataSuffix": "e2e"])
+        var info = HostAppIdentity.appInfo(app: app.path)
+        #expect(HostAppIdentity.cliScheme(info: info) == "alohajet-e2e")
+        #expect(HostAppIdentity.dataSuffix(info: info) == "e2e")
+        #expect(HostAppIdentity.name(".alohajet", suffix: HostAppIdentity.dataSuffix(info: info)) == ".alohajet-e2e")
+
+        // The shipped jet: `alohajet`, and the empty suffix XcodeGen stamps is none.
+        try write(["CFBundleURLTypes": urlTypes("alohajet"), "AlohaDataSuffix": ""])
+        info = HostAppIdentity.appInfo(app: app.path)
+        #expect(HostAppIdentity.cliScheme(info: info) == "alohajet")
+        #expect(HostAppIdentity.dataSuffix(info: info) == nil)
+        #expect(HostAppIdentity.name("Aloha", suffix: nil) == "Aloha")
+
+        // An app from before the URL type was variant-driven, and no app at all.
+        try write([:])
+        #expect(HostAppIdentity.cliScheme(info: HostAppIdentity.appInfo(app: app.path)) == "alohajet")
+        #expect(HostAppIdentity.appInfo(app: nil) == nil)
+        #expect(HostAppIdentity.cliScheme(info: nil) == "alohajet")
+        // This test binary ships in no app.
+        #expect(AlohaAppLauncher.attachURL == "alohajet://attach")
+    }
+
+    /// A test process keeps off every app's home, token and lane state, the user's
+    /// AlohaJet's included: `test`, over any app's own suffix; an app process is its own.
+    @Test("a test process is the test identity; an app process its Info.plist's")
+    func testProcessIsTheTestIdentity() {
+        #expect(HostAppIdentity.isTestProcess)
+        #expect(HostAppIdentity.dataSuffix == "test")
+        for info: [String: Any]? in [nil, [:], ["AlohaDataSuffix": "e2e"]] {
+            #expect(HostAppIdentity.dataSuffix(info: info, isTestProcess: true) == "test")
+        }
+        #expect(HostAppIdentity.dataSuffix(info: ["AlohaDataSuffix": "e2e"], isTestProcess: false) == "e2e")
+        #expect(HostAppIdentity.dataSuffix(info: ["AlohaDataSuffix": ""], isTestProcess: false) == nil)
+        #expect(HostAppIdentity.dataSuffix(info: nil, isTestProcess: false) == nil)
+        #expect(HostAppIdentity.name(".alohajet") == ".alohajet-test")
+        #expect(AutomationToken.defaultURL.deletingLastPathComponent().lastPathComponent == "Aloha-test")
+    }
+
+    /// The app's ports follow its identity, by the desktop's rule (`IdentityPorts`): a shipped
+    /// app's are the bases, so the user's AlohaJet CLI is unchanged; an e2e build's are +100
+    /// and a test process's +200, so neither meets the user's AlohaJet or its relay on 8765.
+    @Test("the app's ports are the shipped ones, +100 for an e2e build, +200 for a test process")
+    func portsFollowTheIdentity() {
+        #expect(HostAppIdentity.port(8765, suffix: nil) == 8765)
+        #expect(HostAppIdentity.port(9222, suffix: nil) == 9222)
+        #expect(HostAppIdentity.port(8765, suffix: "e2e") == 8865)
+        #expect(HostAppIdentity.port(9222, suffix: "e2e") == 9322)
+        #expect(HostAppIdentity.port(8765, suffix: "test") == 8965)
+        #expect(HostAppIdentity.port(9222, suffix: "test") == 9422)
+        #expect(AlohaAppLauncher.defaultPort == 8965)
     }
 
     // MARK: - The one-shot launch token
@@ -325,7 +409,7 @@ struct AlohaAppLauncherTests {
     // outlives its launch, the token does not.
     @Test("the headless launch token exists for the launch and is gone after it")
     func launchTokenIsOneShot() async throws {
-        #expect(AlohaAppLauncher.headlessLaunchTokenPath.hasSuffix("/.alohajet/headless-launch"))
+        #expect(AlohaAppLauncher.headlessLaunchTokenPath.hasSuffix("/.alohajet-test/headless-launch"))  // a test process's own home
 
         nonisolated final class Observed: @unchecked Sendable { var presentAtOpen = false }
         let path = Self.scratchTokenPath()
@@ -333,7 +417,7 @@ struct AlohaAppLauncherTests {
         let probe = ProbeSpy(nilAnswers: 1)
         probe.state = AlohaAppState(headless: true, visibleWindow: false)
         let subject = AlohaAppLauncher(
-            probe: { await probe.probe($0) },
+            probe: { try await probe.probe($0) },
             open: { _, _ in observed.presentAtOpen = FileManager.default.fileExists(atPath: path) },
             instances: { [] }, terminate: { _ in },
             pollInterval: .zero, attempts: 5, launchTokenPath: path)
@@ -386,6 +470,80 @@ struct AlohaAppLauncherTests {
         #expect(open.opened.isEmpty, "nothing was launched")
         #expect(processes.terminated.isEmpty, "this run did not start that instance")
         #expect(AlohaAppLaunchError.automationOff.description.contains("Settings"))
+    }
+
+    // The listener took the connection, so the server is on: saying it is off would send the
+    // user to a toggle that is already set, past the prompt that is actually holding the app.
+    @Test("--headless against a running app that never answers says it is not responding, not off")
+    func headlessReportsARunningAppThatDoesNotAnswer() async throws {
+        let open = OpenSpy()
+        let probe = ProbeSpy()
+        probe.notResponding = true
+        let processes = ProcessSpy()
+        processes.running = [4242]
+        var log: [String] = []
+
+        await #expect(throws: AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString)) {
+            try await launcher(open: open, probe: probe, processes: processes)
+                .ensureRunning(endpoint: endpoint, headless: true) { log.append($0) }
+        }
+        #expect(open.opened.isEmpty, "nothing was launched")
+        #expect(processes.terminated.isEmpty)
+        // Not this run's instance, so no word about one left running.
+        #expect(log.isEmpty)
+
+        // Nor from a plain run: what it launched has a window.
+        let plain = ProbeSpy()
+        plain.notResponding = true
+        var plainLog: [String] = []
+        await #expect(throws: AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString)) {
+            try await launcher(open: OpenSpy(), probe: plain)
+                .ensureRunning(endpoint: endpoint, headless: false) { plainLog.append($0) }
+        }
+        #expect(plainLog == ["launched or activated \(AlohaAppLauncher.hostName)"])
+
+        let message = AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString).description
+        #expect(message.contains("http://127.0.0.1:8965"))
+        #expect(message.contains("not responding"))
+        #expect(message.contains("permission prompt"))
+        #expect(message.contains("check the screen"))
+        #expect(!message.contains("automation server is off"))
+    }
+
+    // What holds it may be waiting on the user at the screen, so it is not this run's to stop.
+    @Test("a headless launch that stops answering is reported as not responding and left running")
+    func headlessLaunchThatDoesNotAnswerIsLeftRunning() async throws {
+        let probe = ProbeSpy(nilAnswers: 2)
+        probe.notResponding = true
+        let processes = ProcessSpy()
+        processes.launches = [777]
+        var log: [String] = []
+
+        await #expect(throws: AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString)) {
+            try await launcher(open: OpenSpy(), probe: probe, processes: processes)
+                .ensureRunning(endpoint: endpoint, headless: true) { log.append($0) }
+        }
+        #expect(probe.calls == 3, "the first silent answer ends the wait")
+        #expect(processes.terminated.isEmpty)
+        #expect(processes.running == [777])
+        // An invisible process is still running, so the run says so, and how to stop it.
+        #expect(log.last == """
+            the headless instance this run launched is still running, with no window — \
+            stop it with: kill 777
+            """)
+
+        // A pid this CLI cannot name is still a running instance worth a word.
+        let unnamed = ProbeSpy(nilAnswers: 1)
+        unnamed.notResponding = true
+        var unnamedLog: [String] = []
+        await #expect(throws: AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString)) {
+            try await launcher(open: OpenSpy(), probe: unnamed)
+                .ensureRunning(endpoint: endpoint, headless: true) { unnamedLog.append($0) }
+        }
+        #expect(unnamedLog.last == """
+            the headless instance this run launched is still running, with no window — \
+            stop it in Activity Monitor
+            """)
     }
 
     // A launch that ended up WINDOWED is never stopped, whoever gave it the window: the
