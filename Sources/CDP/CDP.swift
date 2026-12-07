@@ -858,6 +858,45 @@ public struct ChromeLauncher: Sendable {
         #endif
     }
 
+    /// The Chrome arguments the environment asks for, in a fixed order.
+    ///
+    /// - `ALOHAJET_CHROME_USER_AGENT` — GCE hunters: a Safari-like UA so Cloudflare does not
+    ///   treat Chromium as a bot. Unset or empty keeps Chrome's own default. This is the UA
+    ///   STRING only — Chromium still derives Sec-CH-UA client hints from its real build, so
+    ///   a site reading those is not fooled by this alone.
+    /// - `ALOHAJET_CHROME_PROXY` — `[scheme://]host:port` for `--proxy-server`, the host a
+    ///   name, an IPv4 address or a bracketed IPv6 one (`[::1]`), the port within 1-65535.
+    ///   Credentials are REFUSED rather than passed on: Chrome ignores `user:pass@` in this flag, and an
+    ///   environment variable is recorded by whatever runs the process (a sandbox's operation
+    ///   log, `/proc/<pid>/environ`), so the proxy must admit by source address instead.
+    /// - `ALOHAJET_CHROME_MEDIA` — `1` lets a page's media play with no user gesture and
+    ///   with no audio device: `--autoplay-policy=no-user-gesture-required` and
+    ///   `--disable-audio-output` (a null sink on a real-time clock). A headless box has no
+    ///   sound card and no one to click "play", and decoding audio needs neither.
+    static func environmentArguments(_ environment: [String: String]) throws -> [String] {
+        var arguments: [String] = []
+        if let userAgent = environment["ALOHAJET_CHROME_USER_AGENT"], !userAgent.isEmpty {
+            arguments.append("--user-agent=\(userAgent)")
+        }
+        if let proxy = environment["ALOHAJET_CHROME_PROXY"], !proxy.isEmpty {
+            guard let match = proxy.wholeMatch(
+                      of: /(?:(?:https?|socks[45]):\/\/)?(?:[A-Za-z0-9.\-]+|\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\]):([0-9]{1,5})/),
+                  let port = Int(match.1), (1...65_535).contains(port)
+            else {
+                throw CDPError.discoveryFailed(
+                    "ALOHAJET_CHROME_PROXY must be [scheme://]host:port (port 1-65535) with no credentials")
+            }
+            arguments.append("--proxy-server=\(proxy)")
+        }
+        if environment["ALOHAJET_CHROME_MEDIA"] == "1" {
+            arguments.append(contentsOf: [
+                "--autoplay-policy=no-user-gesture-required",
+                "--disable-audio-output",
+            ])
+        }
+        return arguments
+    }
+
     /// Launch Chrome with remote debugging enabled.
     ///
     /// - Parameters:
@@ -875,6 +914,24 @@ public struct ChromeLauncher: Sendable {
         userDataDir providedDir: URL? = nil,
         profileDirectory: String? = nil
     ) throws -> Handle {
+        try launch(
+            port: port, headless: headless, userDataDir: providedDir,
+            profileDirectory: profileDirectory,
+            environment: ProcessInfo.processInfo.environment,
+            temporaryRoot: temporaryDirectory)
+    }
+
+    // Per-call fixture boundary, as for `reapStaleProfiles(in:)`: a test hands in the
+    // environment and the directory throwaway profiles are made in, so it can watch what a
+    // failed launch leaves behind without touching the process's own.
+    func launch(
+        port: Int,
+        headless: Bool,
+        userDataDir providedDir: URL?,
+        profileDirectory: String?,
+        environment: [String: String],
+        temporaryRoot: URL
+    ) throws -> Handle {
         guard isAvailable else {
             throw CDPError.discoveryFailed("Chrome executable not found at \(executablePath)")
         }
@@ -887,13 +944,18 @@ public struct ChromeLauncher: Sendable {
             throw CDPError.discoveryFailed("remote-debugging port \(port) is out of range (1-65535)")
         }
 
+        // Before any profile exists: a refusal thrown after the directory is made returns no
+        // `Handle` to remove it, and the reaper spares it while this process lives, so a
+        // long-lived server retrying a bad proxy would leave one directory per attempt.
+        let environmentArguments = try Self.environmentArguments(environment)
+
         let ownsUserDataDir = providedDir == nil
         let userDataDir: URL
         if let providedDir {
             userDataDir = providedDir
         } else {
-            Self.reapStaleProfiles()
-            userDataDir = temporaryDirectory
+            Self.reapStaleProfiles(in: temporaryRoot)
+            userDataDir = temporaryRoot
                 .appendingPathComponent("alohajet-cdp-\(UUID().uuidString)", isDirectory: true)
             // 0700: a throwaway profile still accumulates cookies, history and cache for
             // every page the run visits, in a world-readable temp directory.
@@ -938,14 +1000,7 @@ public struct ChromeLauncher: Sendable {
         if !ownsUserDataDir, let profileDirectory {
             arguments.append("--profile-directory=\(profileDirectory)")
         }
-        // GCE hunters: a Safari-like UA so Cloudflare does not treat Chromium as a
-        // bot. Unset or empty keeps Chrome's own default. This is the UA STRING
-        // only — Chromium still derives Sec-CH-UA client hints from its real
-        // build, so a site reading those is not fooled by this alone.
-        if let userAgent = ProcessInfo.processInfo.environment["ALOHAJET_CHROME_USER_AGENT"],
-           !userAgent.isEmpty {
-            arguments.append("--user-agent=\(userAgent)")
-        }
+        arguments.append(contentsOf: environmentArguments)
         arguments.append("about:blank")
         process.arguments = arguments
         // stdout stays silenced; stderr is captured to a file, since it is the only place
@@ -953,7 +1008,7 @@ public struct ChromeLauncher: Sendable {
         // fills its buffer and blocks the browser. Lives outside any profile directory
         // (a caller-provided real profile must not be written into); `terminate()` removes it.
         process.standardOutput = FileHandle.nullDevice
-        let stderrLogURL = temporaryDirectory
+        let stderrLogURL = temporaryRoot
             .appendingPathComponent("alohajet-chrome-stderr-\(UUID().uuidString).log")
         var capturedStderr: URL?
         // 0600: Chrome's stderr quotes the URLs it fails on.
