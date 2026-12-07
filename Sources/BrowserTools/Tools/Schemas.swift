@@ -80,7 +80,7 @@ Work with browser tabs. Six actions.
 
 **list** — every open tab: its id, title, URL, and which one is in use.
 
-**read** — returns one tab's page as interactive markdown: headings, lists, links, tables and paragraphs, with every actionable element (link, button, input, select) carrying a trailing {aloha-id="..."} marker, and every checkbox or radio saying whether it is checked. Those ids are what page_click, page_type, page_select and get_text address. Without tab_id it reads the tab in use. A tab that cannot produce interactive markdown (a non-web tab, or one with no attached DOM) falls back to plain markdown with no ids.
+**read** — returns one tab's page as interactive markdown: headings, lists, links, tables and paragraphs, with every actionable element (link, button, input, select) carrying a trailing {aloha-id="..."} marker, and every checkbox or radio saying whether it is checked. Those ids are what page_click, page_type, page_select and get_text address. Without tab_id it reads the tab in use. A tab that cannot produce interactive markdown (a non-web tab, or one with no attached DOM) falls back to plain markdown with no ids. A tab showing a PDF, or a page with a PDF in an iframe, also returns the document's text page by page when the browser can extract it; a scanned page has no text.
 
 **open** — ONE call opens a new tab at url, puts it in use (the page tools now act on it) AND returns its page, so there is no separate "use" or "read" call to make. Only http and https URLs are accepted. When the user asks you to open a page, this tab is the page they asked for: leave it open. Pass controlled_by: "user" instead only to hand the user a link to read without driving it; that opens a tab that is the user's and returns no page.
 

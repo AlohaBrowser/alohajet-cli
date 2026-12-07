@@ -339,6 +339,9 @@ private func readPageBody(_ tab: TabHandle, _ tabsWindow: TabsWindow, _ ctx: Man
                 let reason = interactResult.diagnostics.domError ?? interactResult.diagnostics.serializeError ?? "unknown"
                 sections.append("(Interactive markdown empty: \(reason))")
             }
+            if let cdpTab = tab as? CDPTabHandle, let pdfText = await cdpTab.pdfTextSection() {
+                sections.append(pdfText)
+            }
 
             // The viewport screenshot rides the result. It used to be handed to a
             // session method nothing implemented, so the capture round-trip was paid

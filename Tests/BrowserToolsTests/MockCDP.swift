@@ -129,6 +129,19 @@ final class MockCDP {
     /// to the plain `bodyText` catch-all below.
     var alohaRawCallReplies: [(match: String, reply: JSValue)] = []
 
+    /// The reply to `Page.getFrameTree` (its `frameTree` object). `nil` keeps the empty
+    /// `{}` every unscripted command gets, which reads as a page with no PDF in it.
+    var frameTreeReply: JSValue?
+
+    /// What `HeadlessExperimental.getPdfText` answers, by the `frameId` it is asked for:
+    /// a result object, or a CDP error `(code, message)`. A frame with no entry gets `{}`.
+    var pdfTextReplies: [String: PdfTextReply] = [:]
+
+    enum PdfTextReply {
+        case text(JSValue)
+        case error(code: Int, message: String)
+    }
+
     private struct FakeTarget {
         var targetId: String
         var url: String
@@ -308,6 +321,15 @@ final class MockCDP {
             return [response.stringify()]
         }
 
+        if method == "HeadlessExperimental.getPdfText",
+           case .error(let code, let text)? = pdfTextReplies[params["frameId"]?.stringValue ?? ""] {
+            let response = JSValue.object([
+                ("id", .number(Double(id))),
+                ("error", .object([("code", .number(Double(code))), ("message", .string(text))]))
+            ])
+            return [response.stringify()]
+        }
+
         if method == "Page.captureScreenshot", screenshotFailRemaining > 0 {
             screenshotFailRemaining -= 1
             let response = JSValue.object([
@@ -338,6 +360,13 @@ final class MockCDP {
 
     private func result(forMethod method: String, params: JSValue, sessionId: String?) -> JSValue {
         switch method {
+        case "Page.getFrameTree" where frameTreeReply != nil:
+            return .object([("frameTree", frameTreeReply!)])
+
+        case "HeadlessExperimental.getPdfText":
+            if case .text(let reply)? = pdfTextReplies[params["frameId"]?.stringValue ?? ""] { return reply }
+            return .object([])
+
         case "Target.createTarget":
             let url = params["url"]?.stringValue ?? "about:blank"
             nextTargetSeq += 1
