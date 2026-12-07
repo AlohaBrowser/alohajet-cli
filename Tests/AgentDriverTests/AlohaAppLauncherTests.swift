@@ -481,13 +481,26 @@ struct AlohaAppLauncherTests {
         probe.notResponding = true
         let processes = ProcessSpy()
         processes.running = [4242]
+        var log: [String] = []
 
         await #expect(throws: AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString)) {
             try await launcher(open: open, probe: probe, processes: processes)
-                .ensureRunning(endpoint: endpoint, headless: true) { _ in }
+                .ensureRunning(endpoint: endpoint, headless: true) { log.append($0) }
         }
         #expect(open.opened.isEmpty, "nothing was launched")
         #expect(processes.terminated.isEmpty)
+        // Not this run's instance, so no word about one left running.
+        #expect(log.isEmpty)
+
+        // Nor from a plain run: what it launched has a window.
+        let plain = ProbeSpy()
+        plain.notResponding = true
+        var plainLog: [String] = []
+        await #expect(throws: AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString)) {
+            try await launcher(open: OpenSpy(), probe: plain)
+                .ensureRunning(endpoint: endpoint, headless: false) { plainLog.append($0) }
+        }
+        #expect(plainLog == ["launched or activated \(AlohaAppLauncher.hostName)"])
 
         let message = AlohaAppLaunchError.notResponding(endpoint: endpoint.absoluteString).description
         #expect(message.contains("http://127.0.0.1:8965"))
