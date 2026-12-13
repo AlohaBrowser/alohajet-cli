@@ -488,6 +488,21 @@ final class CDPBrowserTab: BrowserTab {
         if imageFormat == "jpeg" {
             params["quality"] = .number(80)
         }
+        // THE CAPTURE NAMES ITS RECTANGLE: the visual viewport, at the page's scroll position.
+        // A capture with no `clip` is the browser's own idea of "what is on screen", and on a
+        // headless Chromium that idea was seen to be wrong for a whole run: every capture came
+        // back as the page moved DOWN by its scroll offset, white above it, and all white once
+        // the page was scrolled past one viewport (Online-Mind2Web runs 49087319078 and
+        // 49094695097, where the judge was shown blank pictures). Captures of the same tab at
+        // the same moments that named their rectangle were right. What puts the browser in that
+        // state is not known; naming the rectangle does not depend on it. An endpoint whose
+        // layout metrics name no visual viewport gets the capture it always got.
+        let metrics = try? await withCDPDeadline(milliseconds: 2_000) {
+            try await self.session.client.send(method: "Page.getLayoutMetrics", params: [:], sessionId: sessionId)
+        }
+        if let clip = CDPBrowserTab.visualViewportClip(metrics) {
+            params["clip"] = clip
+        }
         // A BACKGROUND tab has no compositor surface, so `fromSurface: true` can
         // hang until the deadline. Short first attempt, then `Page.bringToFront`
         // and one retry — measured >20s hang became 163ms once the tab was
@@ -496,11 +511,27 @@ final class CDPBrowserTab: BrowserTab {
         guard let data = result["data"]?.stringValue, !data.isEmpty else { return nil }
         let mime = imageFormat == "png" ? "image/png" : "image/jpeg"
         let dataUrl = "data:\(mime);base64,\(data)"
-        let metrics = try? await session.client.send(method: "Page.getLayoutMetrics", params: [:], sessionId: sessionId)
         let viewport = metrics?["cssLayoutViewport"]
         let width = viewport?["clientWidth"]?.doubleValue ?? 0
         let height = viewport?["clientHeight"]?.doubleValue ?? 0
         return ViewportCaptureMetadata(base64: dataUrl, imageWidth: Int(width), imageHeight: Int(height))
+    }
+
+    /// The visual viewport as a `Page.captureScreenshot` clip: page coordinates, CSS pixels,
+    /// scale 1. Nil when the layout metrics name no visual viewport with a size, and the
+    /// capture is then sent with no clip.
+    nonisolated static func visualViewportClip(_ metrics: JSValue?) -> JSValue? {
+        guard let viewport = metrics?["cssVisualViewport"],
+              let width = viewport["clientWidth"]?.doubleValue, width > 0,
+              let height = viewport["clientHeight"]?.doubleValue, height > 0
+        else { return nil }
+        return .object([
+            ("x", .number(viewport["pageX"]?.doubleValue ?? 0)),
+            ("y", .number(viewport["pageY"]?.doubleValue ?? 0)),
+            ("width", .number(width)),
+            ("height", .number(height)),
+            ("scale", .number(1))
+        ])
     }
 }
 
