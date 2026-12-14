@@ -1158,6 +1158,8 @@ func emitInViewportElement(_ node: DomNode, _ depth: Int, _ nodesById: [String: 
             c += " [\(type): \(state)]"
         }
     }
+    // A sortable column header says its name and its sort state, not its icons' alts.
+    if tag != "input", tag != "select", tag != "textarea", let sortText = sortableHeaderText(node) { c = "[\(sortText)]" }
     if node.interactivity.isFileInput { c += " [uploadable]" }
     if isElementDisabled(node) { c += " [DISABLED]" }
     c = appendAriaStateMarkers(c, node)
@@ -1354,7 +1356,13 @@ private func contentText(_ node: DomNode) -> String {
 private let structuralContainerTags: Set<String> = ["ul", "ol", "table", "thead", "tbody", "tfoot", "th", "td", "colgroup", "col"]
 
 /// A header row (cells are `<th>`) is followed by a `| --- |` separator.
-private func renderTableRow(_ node: DomNode, _ nodesById: [String: DomNode]) -> String {
+///
+/// A SORTABLE HEADER CELL (`ALOHAJET_SORTABLE_HEADERS`: the walker marks its click target
+/// `aloha-sort`) reads in place with its id -- `| [Name ▲ sorted ascending] {aloha-id="…" th} |
+/// Information | [Distance ↕ sortable] {aloha-id="…" th} |` -- and what the row printed is
+/// `consumed`, so the walk prints neither the header again nor its icons' alts (`![ascending]`).
+/// Without the walker's mark (the flag off) no cell changes.
+private func renderTableRow(_ node: DomNode, _ nodesById: [String: DomNode], _ options: DomSerializeOptions, _ consumed: inout Set<String>) -> String {
     var cells: [String] = []
     var sawTh = false
     for childId in node.children {
@@ -1362,6 +1370,10 @@ private func renderTableRow(_ node: DomNode, _ nodesById: [String: DomNode]) -> 
         let cellTag = cell.element.tagName.lowercased()
         guard cellTag == "th" || cellTag == "td" else { continue }
         if cellTag == "th" { sawTh = true }
+        if let header = sortableHeaderCell(cell, nodesById, options, &consumed) {
+            cells.append(header)
+            continue
+        }
         cells.append(contentText(cell) + ariaCurrentMarker(cell))
     }
     guard !cells.isEmpty else { return "" }
@@ -1369,6 +1381,69 @@ private func renderTableRow(_ node: DomNode, _ nodesById: [String: DomNode]) -> 
     guard sawTh else { return row }
     let separator = "| " + Array(repeating: "---", count: cells.count).joined(separator: " | ") + " |"
     return row + "\n" + separator
+}
+
+/// The inside of a sortable header's brackets: its name, then its state -- `Name ▲ sorted
+/// ascending`, `Name ▼ sorted descending`, `Distance ↕ sortable`. Nil for any node the walker did
+/// not mark `aloha-sort` (always, with `ALOHAJET_SORTABLE_HEADERS` off).
+func sortableHeaderText(_ node: DomNode) -> String? {
+    guard let state = node.element.attributes["aloha-sort"] else { return nil }
+    let label = truncateText(normalizeWhitespace(node.element.attributes["aloha-sort-label"] ?? ""), interactiveLabelCap)
+    let said: String
+    switch state {
+    case "ascending": said = "\u{25B2} sorted ascending"
+    case "descending": said = "\u{25BC} sorted descending"
+    default: said = "\u{2195} sortable"
+    }
+    return label.isEmpty ? said : label + " " + said
+}
+
+/// How many nodes of one header cell are searched for its sortable target: a header is a name
+/// and an icon or two, so this bounds a pathological cell without missing a real one.
+private let sortableHeaderScanCap = 64
+
+/// The header cell's text as one sortable control, or nil (the cell reads as before). The
+/// target is the cell itself or the kept element under it the walker marked; a target that holds
+/// another control stays on its own line instead, so that control keeps its line too.
+private func sortableHeaderCell(_ cell: DomNode, _ nodesById: [String: DomNode], _ options: DomSerializeOptions, _ consumed: inout Set<String>) -> String? {
+    var stack = [cell]
+    var scanned = 0
+    var target: DomNode?
+    while scanned < sortableHeaderScanCap, let node = stack.popLast() {
+        scanned += 1
+        if node.element.attributes["aloha-sort"] != nil, nodeIsKeptInteractive(node) { target = node; break }
+        stack.append(contentsOf: node.children.reversed().compactMap { nodesById[$0] })
+    }
+    guard let target, !holdsKeptControl(target, nodesById) else { return nil }
+    let rendered = emitInViewportElement(target, 0, nodesById, options)
+    guard !rendered.isEmpty else { return nil }
+    consumed.insert(target.id)
+    if target.id != cell.id { consumeQuietDescendants(cell, nodesById, &consumed) }
+    return rendered + occlusionMarker(target)
+}
+
+private func holdsKeptControl(_ node: DomNode, _ nodesById: [String: DomNode]) -> Bool {
+    node.children.contains { id in
+        guard let child = nodesById[id] else { return false }
+        return nodeIsKeptInteractive(child) || holdsKeptControl(child, nodesById)
+    }
+}
+
+/// Marks every descendant of `node` holding no kept control as consumed (the header's icon, its
+/// text) and returns whether any descendant held one; a held control and its ancestors are
+/// still walked.
+@discardableResult
+private func consumeQuietDescendants(_ node: DomNode, _ nodesById: [String: DomNode], _ consumed: inout Set<String>) -> Bool {
+    var holds = false
+    for childId in node.children {
+        guard let child = nodesById[childId] else { continue }
+        if nodeIsKeptInteractive(child) || consumeQuietDescendants(child, nodesById, &consumed) {
+            holds = true
+        } else {
+            consumed.insert(childId)
+        }
+    }
+    return holds
 }
 
 /// Whether a node renders as a kept interactive element (gets an actionable `{aloha-id …}` trailer).
@@ -1696,7 +1771,7 @@ func renderFullNode(
 
     // Containers and cells render nothing on their own line; their content is folded into the row.
     if tag == "tr" {
-        return renderTableRow(node, nodesById)
+        return renderTableRow(node, nodesById, options, &consumed)
     }
     if structuralContainerTags.contains(tag) { return "" }
 

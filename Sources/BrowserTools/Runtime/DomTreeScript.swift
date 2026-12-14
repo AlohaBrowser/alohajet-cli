@@ -1,5 +1,17 @@
 import Foundation
 
+/// `ALOHAJET_SORTABLE_HEADERS=1` (or true/yes/on): a click-to-sort table header gets an aloha-id
+/// and reads with its sort state (the walker's `sortableHeaderInfo`, the serializer's
+/// `sortableHeaderText`). Off by default; off, the walker never runs the check and the read is
+/// unchanged. Read via `getenv` on every walk so a test's `setenv` is seen at once.
+nonisolated public func sortableHeadersEnabled() -> Bool {
+    guard let raw = getenv("ALOHAJET_SORTABLE_HEADERS") else { return false }
+    switch String(cString: raw).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "1", "true", "yes", "on": return true
+    default: return false
+    }
+}
+
 /// Produces the page-side document walker injected via the tab layer. It walks
 /// the live document, decides which nodes are interactive / visible / topmost,
 /// assigns each kept node a stable hashed `aloha-id` (also written back onto the
@@ -17,6 +29,7 @@ import Foundation
 nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractive: Bool) -> String {
     let collectAllInteractive = focusInteractive
     let debug = false
+    let sortableHeaders = sortableHeadersEnabled()
     _ = highlight
     return #"""
 (() => {
@@ -1346,6 +1359,102 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
     return false;
   }
 
+  // SORTABLE COLUMN HEADERS (ALOHAJET_SORTABLE_HEADERS, off by default). A click-to-sort table
+  // header is usually a bare `<th>` with a click listener (Angular's `(click)`, React's
+  // `onClick`: neither leaves an attribute) and a sort icon inside it, so none of the signals
+  // above make it interactive: AKC VetNet's results table read `| Name ascending | Information |
+  // Distance indicator |` -- the words are the icons' `alt`s -- with no id to sort by distance
+  // (OM2W run 49320408720). A `<th>` or `role=columnheader` counts as sortable when it carries
+  // `aria-sort`, when it or a descendant names a sort (class / title / aria-label / alt / an
+  // image file name / an attribute name: `sort`, `sorting`, `sortable`, `ascending`,
+  // `descending`, an arrow glyph), or when it or a direct child sets `cursor: pointer` that its
+  // parent does not (an inherited pointer from a clickable row is not the header's own). The
+  // id goes on the element a click should reach: an inner link / button when the header holds
+  // one, else a direct child that owns the pointer, else the header itself. Bounded: the header,
+  // its attribute names and at most SORT_SCAN_CAP descendants, no document-wide query.
+  const SORTABLE_HEADERS = \#(sortableHeaders);
+  const SORT_SCAN_CAP = 24;
+  const sortTargets = new WeakMap();
+  const SORT_WORD = /(?:^|[^A-Za-z])(?:[Ss]ort|SORT)|[a-z]Sort|[Aa]scend|[Dd]escend|ASCEND|DESCEND/;
+  const SORT_DESC = /descend|(?:^|[^a-z])desc(?:[^a-z]|$)|sort-?down|sorted-?desc|[\u25BC\u25BD\u2193]/i;
+  const SORT_ASC = /ascend|(?:^|[^a-z])asc(?:[^a-z]|$)|sort-?up|sorted-?asc|[\u25B2\u25B3\u2191]/i;
+  const SORT_GLYPH = /^[\u25B2\u25BC\u25B3\u25BD\u2191\u2193\u2195\u21C5\u21D5\u2B0D]$/;
+  const SORT_GLYPHS = /[\u25B2\u25BC\u25B3\u25BD\u2191\u2193\u2195\u21C5\u21D5\u2B0D]/g;
+
+  // The words an element says about itself without its text: class, title, aria-label, alt and
+  // an image's file name.
+  function sortSignalText(el) {
+    const parts = [];
+    try {
+      const cls = typeof el.className === "string" ? el.className : (el.getAttribute("class") || "");
+      parts.push(cls, el.getAttribute("title") || "", el.getAttribute("aria-label") || "", el.getAttribute("alt") || "");
+      const src = el.getAttribute("src") || (el.getAttribute("href") && el.tagName.toLowerCase() === "use" ? el.getAttribute("href") : "");
+      if (src) parts.push(String(src).split(/[?#]/)[0].split("/").pop() || "");
+      const own = Array.from(el.childNodes).filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => (n.textContent || "").trim()).join("");
+      if (SORT_GLYPH.test(own)) parts.push(own);
+    } catch {}
+    return parts.join(" ");
+  }
+
+  function ownsPointer(el, parent) {
+    const style = getComputedStyleCached(el);
+    if (!style || style.cursor !== "pointer") return false;
+    const parentStyle = parent ? getComputedStyleCached(parent) : null;
+    return !parentStyle || parentStyle.cursor !== "pointer";
+  }
+
+  // { state: "ascending" | "descending" | "sortable", label, target } or null.
+  function sortableHeaderInfo(header) {
+    try {
+      const ariaSort = (header.getAttribute("aria-sort") || "").trim().toLowerCase();
+      let signals = sortSignalText(header);
+      let named = SORT_WORD.test(signals) || SORT_GLYPH.test(signals.trim());
+      if (!named) {
+        const names = header.getAttributeNames ? header.getAttributeNames() : [];
+        named = names.some((n) => n !== "aria-sort" && /sort/i.test(n));
+      }
+      const indicators = [];
+      const scanned = header.querySelectorAll("*");
+      for (let i = 0; i < scanned.length && i < SORT_SCAN_CAP; i++) {
+        const text = sortSignalText(scanned[i]);
+        if (SORT_WORD.test(text) || SORT_GLYPH.test(text.trim())) {
+          indicators.push(scanned[i]);
+          signals += " " + text;
+        }
+      }
+      const headerPointer = ownsPointer(header, header.parentElement);
+      let pointerChild = null;
+      if (!headerPointer)
+        for (const child of header.children) if (ownsPointer(child, header)) { pointerChild = child; break; }
+      if (!ariaSort && !named && !indicators.length && !headerPointer && !pointerChild) return null;
+
+      let state = "sortable";
+      if (ariaSort === "ascending" || ariaSort === "descending") state = ariaSort;
+      else if (!ariaSort) {
+        const desc = SORT_DESC.test(signals), asc = SORT_ASC.test(signals);
+        if (desc && !asc) state = "descending";
+        else if (asc && !desc) state = "ascending";
+      }
+
+      // What the header says, without its indicators: the icons' alts were never its name.
+      let label = "";
+      try {
+        const clone = header.cloneNode(true);
+        const cloned = clone.querySelectorAll("*");
+        const drop = [];
+        for (let i = 0; i < cloned.length && i < SORT_SCAN_CAP; i++) if (indicators.includes(scanned[i])) drop.push(cloned[i]);
+        for (const el of drop) if (el.parentNode) el.parentNode.removeChild(el);
+        label = (clone.textContent || "").replace(SORT_GLYPHS, " ").replace(/\s+/g, " ").trim();
+      } catch {}
+      if (!label) label = (header.getAttribute("aria-label") || "").trim();
+
+      let target = header.querySelector("a[href], button, [role=button], [role=link], [onclick]");
+      if (!target) target = pointerChild || header;
+      return { state, label, target };
+    } catch {}
+    return null;
+  }
+
   function isLikelyInteractive(element) {
     if (!element || element.nodeType !== Node.ELEMENT_NODE) return false;
     const tag = element.tagName.toLowerCase();
@@ -1622,7 +1731,7 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
     let shouldConsider = false;
     if (node.isInteractive)
       if (inheritedHighlight) {
-        if (hasInteractiveSignals(element)) shouldConsider = true;
+        if (hasInteractiveSignals(element) || node.__sortHeader) shouldConsider = true;
         else shouldConsider = false;
       } else shouldConsider = true;
     else shouldConsider = false;
@@ -1954,6 +2063,26 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
         readonly: false, multiline: false, checked: data.checked, indeterminate: data.indeterminate };
     }
 
+    // A sortable column header (see `sortableHeaderInfo`): its state and its name ride as
+    // attributes for the serializer, on the element a click should reach. A header whose target
+    // is an inner element hands its info down; the walk reaches that element next.
+    let sortHeader = null;
+    if (SORTABLE_HEADERS) {
+      try {
+        sortHeader = sortTargets.get(element) || null;
+        if (!sortHeader && (lowerTag === "th" || element.getAttribute("role") === "columnheader") && isElementVisible(element)) {
+          const info = sortableHeaderInfo(element);
+          if (info && info.target === element) sortHeader = info;
+          else if (info) sortTargets.set(info.target, info);
+        }
+        if (sortHeader) {
+          descriptor.attributes["aloha-sort"] = sortHeader.state;
+          if (sortHeader.label) descriptor.attributes["aloha-sort-label"] = sortHeader.label;
+          descriptor.__sortHeader = true;
+        }
+      } catch {}
+    }
+
     let highlighted = false;
     descriptor.isVisible = isElementVisible(element);
     if (descriptor.isVisible) {
@@ -1964,7 +2093,7 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
       const isMenuItem = role === "option" || role === "menuitem" || role === "menuitemcheckbox" || role === "menuitemradio";
       const isToggleRole = role === "switch" || role === "checkbox" || role === "radio" || !!hiddenToggle;
       const hasCheckedState = element.hasAttribute("aria-checked") || element.hasAttribute("aria-pressed");
-      descriptor.isInteractive = isFormElement || hiddenToggle ? true : isInteractive(element);
+      descriptor.isInteractive = isFormElement || hiddenToggle || sortHeader ? true : isInteractive(element);
       // The genuine actionable signal, captured BEFORE the text-content promotion below. Only
       // truly actionable elements are probed for occlusion: a covered paragraph promoted to
       // "interactive" purely for emission is not something to annotate as "dismiss to interact".
