@@ -207,7 +207,7 @@ struct ObservationOnScreenTests {
                                                                  onScreenFirst: false, onScreen: Self.linkIds,
                                                                  legendLines: read.legendLines))
         // The flag off is the head+tail slice: it can cut mid-line; the line cut never does.
-        #expect(plain.contains("\n\n… [observation truncated:"))
+        #expect(plain.markdown.contains("\n\n… [observation truncated:"))
     }
 
     /// Markdown with no actionable line falls back to the head+tail slice, flag or not.
