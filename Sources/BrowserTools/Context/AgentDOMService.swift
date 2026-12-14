@@ -1362,11 +1362,155 @@ public final class AgentDOMService {
             + lines.joined(separator: "\n")
     }
 
-    static func cappedObservation(markdown: String, tokenCount: Int, cap: Int?) -> (markdown: String, tokenCount: Int) {
+    /// `ALOHAJET_READ_ONSCREEN_FIRST=1` (or true/yes/on): the observation cap compacts by whole lines
+    /// and funds what is on screen first (`compactedByLines`). Off by default; off, the cap is the
+    /// head+tail slice it always was. Read via `getenv` so a test's `setenv` is seen at once.
+    static func readOnScreenFirstEnabled() -> Bool {
+        guard let raw = getenv("ALOHAJET_READ_ONSCREEN_FIRST") else { return false }
+        switch String(cString: raw).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "1", "true", "yes", "on": return true
+        default: return false
+        }
+    }
+
+    /// The ids of the walked nodes on screen now: visible, and with a box that meets the viewport
+    /// (`distanceToViewportBorder` 0). `isInViewport` alone is no test of that: the walker computes
+    /// it with margin -1, which answers true for every element.
+    static func onScreenAlohaIds(_ nodes: [DomNode]) -> Set<String> {
+        Set(nodes.filter {
+            $0.positioning.isVisible && $0.positioning.isInViewport && $0.positioning.distanceToViewportBorder == 0
+        }.map(\.id))
+    }
+
+    /// The read with the occlusion legend at its head, and how many of its lines the legend takes
+    /// (0 when there is none). The markdown is exactly what the read always built:
+    /// `legend + "\n" + markdown`, or the markdown alone.
+    static func prependingOcclusionLegend(_ legend: [String], to markdown: String) -> (markdown: String, legendLines: Int) {
+        guard !legend.isEmpty else { return (markdown, 0) }
+        let head = legend.joined(separator: "\n")
+        return (head + "\n" + markdown, head.components(separatedBy: "\n").count)
+    }
+
+    /// The ids of the `aloha-id="…"` trailers in a line (or a read).
+    static func alohaIds(in markdown: String) -> Set<String> {
+        var ids = Set<String>()
+        var rest = markdown[...]
+        let marker = "aloha-id=\""
+        while let start = rest.range(of: marker) {
+            let after = rest[start.upperBound...]
+            guard let end = after.firstIndex(of: "\"") else { break }
+            let id = after[..<end]
+            if !id.isEmpty { ids.insert(String(id)) }
+            rest = after[end...]
+        }
+        return ids
+    }
+
+    /// The note the truncation marker carries: how many table rows went missing, said outright, or
+    /// the old advice for prose. Shared by both cuts so a cut table says so whichever one ran.
+    private static func truncationRowNote(hiddenRows: Int) -> String {
+        hiddenRows > 0
+            ? " INCLUDING \(hiddenRows) TABLE ROW\(hiddenRows == 1 ? "" : "S") \u{2014} the list you can see is INCOMPLETE,"
+              + " so do not answer from it: narrow the filter, sort so the rows you need come"
+              + " first, or reduce the page size until the whole table fits"
+            : " scroll or read a specific section for detail"
+    }
+
+    /// Fraction of the char budget the actionable lines may take before prose is funded. Not all of
+    /// it: some prose is what an answer is read from.
+    private static let actionableBudgetShare = 0.75
+
+    /// THE CUT THAT KEEPS WHAT IS ON SCREEN (`ALOHAJET_READ_ONSCREEN_FIRST`). Ported from alohajet's
+    /// dbdevx line (`compactedByLines`, 13b90e19 + 11211348 + c921c673), with this package's marker.
+    ///
+    /// The head+tail slice keeps the top of the document and its end. On a long page the top is the
+    /// site header and the end the footer, so a 2,500-token cap spent its budget on links the agent
+    /// cannot see and cut what it was looking at -- a popup mounted at the end of the body, the
+    /// results table under a tall form -- and it kept the same text wherever the page was scrolled.
+    /// It also cuts mid-line, which can hand the model half an `{aloha-id="…` trailer.
+    ///
+    /// Here whole lines only. The actionable lines (an `{aloha-id="` trailer) are funded first,
+    /// within `actionableBudgetShare` of the budget: the occlusion legend's lines (`legendLines`,
+    /// the head of the read, less its `---` frame -- they name the overlay and the way past it,
+    /// and carry no id of their own here), then the lines carrying
+    /// an id on screen now (`onScreen`), then the other actionable lines in page order; prose
+    /// fills the rest in page order. Emitted lines keep page order; a line that does not fit is
+    /// skipped whole. The first gap that hides a table row (else the first gap) carries the
+    /// marker with the row count, so a cut table still says it is incomplete; later gaps a short
+    /// one. Nil when there is nothing line-shaped to keep (no actionable line, two lines or
+    /// fewer) or everything fit: the caller then cuts head+tail as before.
+    static func compactedByLines(markdown: String, charBudget: Int, hiddenTokens: Int,
+                                 onScreen: Set<String>, legendLines: Int) -> String? {
+        let lines = markdown.components(separatedBy: "\n")
+        guard lines.count > 2 else { return nil }
+        let legendCount = min(max(legendLines, 0), lines.count)
+        let actionable = lines.indices.filter { $0 >= legendCount && lines[$0].contains("{aloha-id=\"") }
+        guard !actionable.isEmpty else { return nil }
+
+        var keep = Set<Int>()
+        var used = 0
+        func take(_ index: Int, limit: Int) {
+            guard !keep.contains(index) else { return }
+            let cost = lines[index].count + 1
+            guard used + cost <= limit else { return }
+            used += cost
+            keep.insert(index)
+        }
+        let actionableLimit = Int(Double(charBudget) * actionableBudgetShare)
+        // The legend's own lines; its `---` frame is prose and waits for the prose pass.
+        let legend = (0..<legendCount).filter { !lines[$0].hasPrefix("---") }
+        let shown = onScreen.isEmpty ? [] : actionable.filter { !alohaIds(in: lines[$0]).isDisjoint(with: onScreen) }
+        for index in legend + shown + actionable { take(index, limit: actionableLimit) }
+        for index in lines.indices { take(index, limit: charBudget) }
+        guard keep.count < lines.count else { return nil }
+
+        // The gaps, in page order: runs of hidden lines.
+        var gaps: [Range<Int>] = []
+        var gapStart: Int?
+        for index in lines.indices {
+            if keep.contains(index) {
+                if let start = gapStart { gaps.append(start..<index); gapStart = nil }
+            } else if gapStart == nil {
+                gapStart = index
+            }
+        }
+        if let start = gapStart { gaps.append(start..<lines.count) }
+        func isTableRow(_ index: Int) -> Bool { lines[index].trimmingCharacters(in: .whitespaces).hasPrefix("|") }
+        let hiddenRows = gaps.reduce(0) { $0 + $1.filter(isTableRow).count }
+        let hiddenChars = max(0, markdown.count - max(0, used - 1))
+        let fullGap = gaps.firstIndex { $0.contains(where: isTableRow) } ?? 0
+        let marker = "… [observation truncated: ~\(max(0, hiddenTokens)) tokens / \(hiddenChars) chars hidden to fit the"
+            + " context budget;\(truncationRowNote(hiddenRows: hiddenRows))] …"
+        let shortMarker = "… [observation truncated here too] …"
+
+        var out: [String] = []
+        var gapIndex = 0
+        var index = 0
+        while index < lines.count {
+            if keep.contains(index) {
+                out.append(lines[index])
+                index += 1
+            } else {
+                out.append(gapIndex == fullGap ? marker : shortMarker)
+                index = gaps[gapIndex].upperBound
+                gapIndex += 1
+            }
+        }
+        return out.joined(separator: "\n")
+    }
+
+    static func cappedObservation(markdown: String, tokenCount: Int, cap: Int?,
+                                  onScreenFirst: Bool = false, onScreen: Set<String> = [],
+                                  legendLines: Int = 0) -> (markdown: String, tokenCount: Int) {
         guard let cap, cap > 0 else { return (markdown, tokenCount) }
         let estTokens = tokenCount > 0 ? tokenCount : (markdown.count + 3) / 4
         guard estTokens > cap else { return (markdown, tokenCount) }
         let charBudget = max(400, Int(Double(markdown.count) * Double(cap) / Double(max(1, estTokens))))
+        if onScreenFirst,
+           let compacted = compactedByLines(markdown: markdown, charBudget: charBudget, hiddenTokens: estTokens - cap,
+                                            onScreen: onScreen, legendLines: legendLines) {
+            return (compacted, cap)
+        }
         let headChars = min(markdown.count, (charBudget * 4) / 5)
         let tailChars = max(0, min(markdown.count - headChars, charBudget - headChars))
         let head = String(markdown.prefix(headChars))
@@ -1390,11 +1534,7 @@ public final class AgentDOMService {
         let hiddenRows = hiddenSlice.split(separator: "\n")
             .filter { $0.trimmingCharacters(in: .whitespaces).hasPrefix("|") }
             .count
-        let rowNote = hiddenRows > 0
-            ? " INCLUDING \(hiddenRows) TABLE ROW\(hiddenRows == 1 ? "" : "S") \u{2014} the list you can see is INCOMPLETE,"
-              + " so do not answer from it: narrow the filter, sort so the rows you need come"
-              + " first, or reduce the page size until the whole table fits"
-            : " scroll or read a specific section for detail"
+        let rowNote = truncationRowNote(hiddenRows: hiddenRows)
         let capped = head
             + "\n\n… [observation truncated: ~\(estTokens - cap) tokens / \(hiddenChars) chars hidden to fit the context budget;\(rowNote)] …\n\n"
             + tail
@@ -1475,10 +1615,8 @@ public final class AgentDOMService {
             // Occlusion legend: name each covering overlay ONCE at the top (the per-node
             // [occ:id] markers reference it), so the model sees "one banner covers the
             // page → dismiss it" instead of a repeated verbose suffix.
-            let occLegend = occlusionLegend(nodes)
-            if !occLegend.isEmpty {
-                markdown = occLegend.joined(separator: "\n") + "\n" + markdown
-            }
+            let withLegend = Self.prependingOcclusionLegend(occlusionLegend(nodes), to: markdown)
+            markdown = withLegend.markdown
 
             try throwIfAborted(signal)
             var tokenCount = estimateTokenCount(markdown)
@@ -1486,8 +1624,13 @@ public final class AgentDOMService {
             // P0: cap this single observation to ALOHAJET_MAX_OBS_TOKENS so one huge
             // page can't blow a small model's context window (e.g. Qwen3-32B = 40_960)
             // on its own. Off when unset/0. See `cappedObservation` for the policy.
+            // With ALOHAJET_READ_ONSCREEN_FIRST the cut keeps the legend, then what is on screen now,
+            // then the other actionable lines (`compactedByLines`); off, head+tail as before.
+            let onScreenFirst = Self.readOnScreenFirstEnabled()
             let cappedObs = Self.cappedObservation(
-                markdown: markdown, tokenCount: tokenCount, cap: Self.maxObservationTokens())
+                markdown: markdown, tokenCount: tokenCount, cap: Self.maxObservationTokens(),
+                onScreenFirst: onScreenFirst, onScreen: onScreenFirst ? Self.onScreenAlohaIds(nodes) : [],
+                legendLines: withLegend.legendLines)
             markdown = cappedObs.markdown
             tokenCount = cappedObs.tokenCount
             // APPENDED AFTER THE CAP, deliberately. The trailer is the part of an observation
