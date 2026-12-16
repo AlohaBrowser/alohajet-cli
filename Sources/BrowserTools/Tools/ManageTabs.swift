@@ -39,6 +39,8 @@ import ToolABI
         )
 
         let result: TabToolResult
+        // The tab a read, use or open showed: the one a JavaScript dialog note belongs on.
+        var subjectTabId: String?
         switch action {
         case "list":
             // Titles and URLs in the model are caches, and only the tools that touched a
@@ -65,6 +67,7 @@ import ToolABI
                 explicit: Self.bool(input, "include_screenshot"),
                 default: webExtractionOptions.defaultIncludeScreenshot)
             result = await manageTabsRead(tabId, tabsWindow, ctx, includeScreenshot)
+            subjectTabId = tabId
         case "open":
             guard let url else {
                 return RawToolResult(output: "url is required for open action", isError: true)
@@ -82,6 +85,7 @@ import ToolABI
                 explicit: Self.bool(input, "include_screenshot"),
                 default: webExtractionOptions.defaultIncludeScreenshot)
             result = await manageTabsOpen(url, tabsWindow, ctx, use, controlledBy, openIncludeScreenshot)
+            subjectTabId = result.tabId
         case "close":
             guard let tabId else {
                 return RawToolResult(output: "tab_id is required for the close action", isError: true)
@@ -92,6 +96,7 @@ import ToolABI
                 return RawToolResult(output: "tab_id is required for the use action", isError: true)
             }
             result = await manageTabsUse(tabId, tabsWindow, ctx)
+            subjectTabId = tabId
         case "unuse":
             result = manageTabsUnuse(ctx)
         default:
@@ -107,10 +112,13 @@ import ToolABI
                 isError: true)
         }
 
-        return RawToolResult(
+        let raw = RawToolResult(
             output: result.output ?? "", isError: result.isError ? true : nil,
             metadata: result.tabIdentity?.metadata,
             images: result.images)
+        // A JavaScript dialog closed on that tab since its last result (``PageDialogGuard``).
+        // Never anything with `ALOHAJET_DIALOG_GUARD` off, so the result is returned as built.
+        return PageDialogGuard.appendingNote(to: raw, tab: subjectTabId.flatMap { tabsWindow.tabs.tab($0) })
     }
 
     static func string(_ input: WorkflowValue?, _ key: String) -> String? {

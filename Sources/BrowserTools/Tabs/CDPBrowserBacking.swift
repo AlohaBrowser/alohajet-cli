@@ -58,10 +58,19 @@ final class CDPTabSession {
     /// Called with the browser's id as soon as ``performAttach()`` has created the tab in the
     /// browser, before the id reaches any caller.
     private let onCreatedInBrowser: (@MainActor (String) -> Void)?
+    /// ``PageDialogGuard`` (`ALOHAJET_DIALOG_GUARD`): whether attaching also subscribes to this
+    /// session's JavaScript dialogs, enables `Page` and closes each dialog as it opens.
+    private let dialogGuard: Bool
+    /// The guard's event subscription and the task draining it; `nil` with the guard off.
+    private var dialogSubscription: UUID?
+    private var dialogTask: Task<Void, Never>?
+    /// The last dialog the guard closed on this tab that no tool result has reported yet.
+    private(set) var pendingDialog: PageDialogRecord?
 
     init(
         client: CDPClient, targetId: String, sessionId: String?, url: String, title: String? = nil,
-        createOnAttach: Bool = false, creationStateChanged: (@MainActor (Bool) -> Void)? = nil, onCreatedInBrowser: (@MainActor (String) -> Void)? = nil
+        createOnAttach: Bool = false, creationStateChanged: (@MainActor (Bool) -> Void)? = nil, onCreatedInBrowser: (@MainActor (String) -> Void)? = nil,
+        dialogGuard: Bool = false
     ) {
         self.client = client
         self.targetId = targetId
@@ -72,10 +81,12 @@ final class CDPTabSession {
         self.creationStateChanged = creationStateChanged
         self.createOnAttach = createOnAttach
         self.onCreatedInBrowser = onCreatedInBrowser
+        self.dialogGuard = dialogGuard
     }
 
     func markDestroyed() {
         isDestroyed = true
+        stopDialogGuard()
     }
 
     /// Ensures the underlying Chrome target exists (creating it for an
@@ -115,7 +126,74 @@ final class CDPTabSession {
         guard let resolved = effectiveTargetId else { throw CDPError.notConnected }
         let session = try await client.attachToTarget(targetId: resolved)
         sessionId = session
+        if dialogGuard { await startDialogGuard(sessionId: session) }
         return session
+    }
+
+    // MARK: JavaScript dialogs (ALOHAJET_DIALOG_GUARD)
+
+    /// Subscribes to this session's `Page.javascriptDialogOpening` BEFORE enabling `Page`, so a
+    /// dialog that was already open when we attached (Chrome reports it on `Page.enable`) reaches
+    /// the same handler as one that opens later. Each dialog is closed from the event path, not
+    /// from the next tool call: until it is closed the renderer answers nothing.
+    private func startDialogGuard(sessionId: String) async {
+        guard dialogTask == nil else { return }
+        let subscription = UUID()
+        dialogSubscription = subscription
+        let events = await client.subscribeEvents(id: subscription)
+        dialogTask = Task { [weak self] in
+            for await event in events {
+                guard event.method == PageDialogGuard.openingEvent, event.sessionId == sessionId else { continue }
+                guard let self else { break }
+                await self.closeDialog(event.params, sessionId: sessionId)
+            }
+        }
+        let client = self.client
+        let enabled: Void? = try? await withCDPDeadline(milliseconds: PageDialogGuard.enableDeadlineMilliseconds) {
+            _ = try await client.send(method: "Page.enable", params: [:], sessionId: sessionId)
+        }
+        // Unanswered, it is left to `ensurePageEnabled` to send again; the subscription is live.
+        if enabled != nil { pageEnabled = true }
+    }
+
+    /// Answers one dialog: `alert` / `beforeunload` accepted, `confirm` / `prompt` dismissed. The
+    /// record the next tool result reports is kept only when the browser took the answer.
+    private func closeDialog(_ params: JSValue, sessionId: String) async {
+        let type = params["type"]?.stringValue ?? ""
+        let accept = PageDialogGuard.accepts(type)
+        let record = PageDialogRecord(
+            type: type,
+            message: PageDialogGuard.clipped(params["message"]?.stringValue ?? ""),
+            url: params["url"]?.stringValue ?? url,
+            accepted: accept,
+            at: Date())
+        let client = self.client
+        var failure: String?
+        do {
+            try await withCDPDeadline(milliseconds: PageDialogGuard.handleDeadlineMilliseconds) {
+                _ = try await client.send(
+                    method: "Page.handleJavaScriptDialog", params: ["accept": .bool(accept)], sessionId: sessionId)
+            }
+            pendingDialog = record
+        } catch {
+            failure = "\(error)"
+        }
+        PageDialogGuard.log(record, failure: failure)
+    }
+
+    /// The dialog record not yet reported, cleared by the reading.
+    func takePendingDialog() -> PageDialogRecord? {
+        defer { pendingDialog = nil }
+        return pendingDialog
+    }
+
+    private func stopDialogGuard() {
+        dialogTask?.cancel()
+        dialogTask = nil
+        guard let subscription = dialogSubscription else { return }
+        dialogSubscription = nil
+        let client = self.client
+        Task { await client.endEventSubscription(subscription) }
     }
 
     /// Enables the `Page` domain once for screenshots / lifecycle reads.

@@ -574,13 +574,18 @@ extension TabHandle {
     /// three failed clicks on one page are one page, not three. Everything the
     /// failure already communicates — its output, its error flag, and so the failed
     /// tense its row prints — is untouched; only the page rides along.
+    ///
+    /// Every page tool's result for this tab passes here, so this is also where a JavaScript
+    /// dialog closed on it since the last result is reported (``PageDialogGuard``; never with
+    /// `ALOHAJET_DIALOG_GUARD` off).
     func naming(_ result: RawToolResult) -> RawToolResult {
-        guard result.metadata == nil else { return result }
+        let noted = PageDialogGuard.appendingNote(to: result, tab: self)
+        guard noted.metadata == nil else { return noted }
         let identity = AgentTabIdentity(
             tabId: id,
             title: title?.isEmpty == false ? title : nil,
             url: url.isEmpty ? nil : url)
-        var named = result
+        var named = noted
         named.metadata = identity.metadata.isEmpty ? nil : identity.metadata
         return named
     }

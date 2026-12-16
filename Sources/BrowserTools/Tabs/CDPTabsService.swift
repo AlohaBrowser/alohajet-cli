@@ -713,6 +713,10 @@ public final class CDPTabsModel: TabsModel {
     /// Handed to every handle this model builds. See ``WakeBudget``.
     var wakeBudget = WakeBudget.standard
 
+    /// Handed to every session this model builds: whether it closes JavaScript dialogs as they
+    /// open. See ``PageDialogGuard``. Read from `ALOHAJET_DIALOG_GUARD` once, here.
+    var dialogGuard = PageDialogGuard.isEnabled()
+
     public init(
         client: CDPClient,
         chatId: String? = nil,
@@ -782,7 +786,8 @@ public final class CDPTabsModel: TabsModel {
             client: client, targetId: targetId, sessionId: nil, url: url, title: title,
             createOnAttach: spec != nil,
             creationStateChanged: { [weak self] in self?.creationStateChanged($0) },
-            onCreatedInBrowser: attributeToChat)
+            onCreatedInBrowser: attributeToChat,
+            dialogGuard: dialogGuard)
         let handle = CDPTabHandle(
             session: session,
             tabType: spec?.tabType ?? "website",

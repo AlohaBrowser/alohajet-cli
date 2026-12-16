@@ -129,6 +129,11 @@ final class MockCDP {
     /// to the plain `bodyText` catch-all below.
     var alohaRawCallReplies: [(match: String, reply: JSValue)] = []
 
+    /// A JavaScript dialog already open on the page (`Page.javascriptDialogOpening` params).
+    /// Chrome reports a pending dialog to a session that enables `Page`; this fake does the
+    /// same, once, on the next `Page.enable`, before its reply.
+    var openDialogOnPageEnable: JSValue?
+
     private struct FakeTarget {
         var targetId: String
         var url: String
@@ -333,6 +338,15 @@ final class MockCDP {
             ("id", .number(Double(id))),
             ("result", result)
         ])
+        if method == "Page.enable", let dialog = openDialogOnPageEnable {
+            openDialogOnPageEnable = nil
+            let event = JSValue.object([
+                ("method", .string("Page.javascriptDialogOpening")),
+                ("params", dialog),
+                ("sessionId", sessionId.map { JSValue.string($0) } ?? .null)
+            ])
+            return [event.stringify(), response.stringify()]
+        }
         return [response.stringify()]
     }
 
