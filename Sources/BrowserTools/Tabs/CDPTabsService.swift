@@ -192,6 +192,17 @@ public final class CDPTabHandle: TabHandle, StepTraceTab {
         }
     }
 
+    /// `Page.crash` (ALOHAJET_FRESH_RENDERER, see ``RendererCrashing``): handled off the page's main
+    /// thread, so it ends a renderer whose main thread never returns. Best-effort and bounded; a crash
+    /// that works gets no answer.
+    public func crashRenderer() async {
+        let session = self.session
+        _ = try? await withCDPDeadline(milliseconds: 2_000) {
+            let sessionId = try await session.ensureAttached()
+            return try await session.client.send(method: "Page.crash", params: [:], sessionId: sessionId)
+        }
+    }
+
     /// Resolves an `aloha_id` to the serialized node from the DOM service's
     /// MOST RECENT snapshot — a pure read of the already-extracted cache: no CDP
     /// round-trip, no DOM re-extraction, so the step trace never perturbs the page or
@@ -1484,3 +1495,5 @@ final class NetworkLogWriter {
             .map { ($0.key, JSValue.string(redactHeaderValue(name: $0.key, value: $0.value))) })
     }
 }
+
+extension CDPTabHandle: RendererCrashing {}
