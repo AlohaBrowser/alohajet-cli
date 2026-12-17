@@ -166,6 +166,25 @@ public actor CDPClient: CDPTransport {
     private var nextID: Int = 0
     private var pending: [Int: CheckedContinuation<JSValue, Error>] = [:]
 
+    // MARK: Overrun stop (ALOHAJET_STOP_OVERRUN, see OverrunStop)
+
+    /// Whether abandoned page scripts are stopped. Read once per client.
+    var stopsOverruns = OverrunStop.isEnabled()
+    /// Each command in flight: its method, session, and whether an abandonment counts.
+    private var inFlight: [Int: (method: String, sessionId: String?, tracked: Bool)] = [:]
+    /// Page-script commands whose caller gave up, by id, with their session: still running or queued
+    /// in the page until the browser answers them.
+    private var abandoned: [Int: String] = [:]
+    /// Sessions a stop loop is running for.
+    private var stopping: Set<String> = []
+    /// `Runtime.terminateExecution` commands sent by the stop loop.
+    private(set) var overrunStops = 0
+    /// Abandoned page-script commands the browser has not answered yet.
+    var abandonedCount: Int { abandoned.count }
+
+    /// Turns the overrun stop on or off for this client (tests).
+    func setStopsOverruns(_ on: Bool) { stopsOverruns = on }
+
     private var eventContinuations: [UUID: AsyncStream<CDPEvent>.Continuation] = [:]
 
     private var receiveLoop: Task<Void, Never>?
@@ -300,12 +319,15 @@ public actor CDPClient: CDPTransport {
         try await dispatch(method: method, params: params, sessionId: sessionId)
     }
 
-    private func dispatch(method: String, params: [String: JSValue], sessionId: String?) async throws -> JSValue {
+    private func dispatch(
+        method: String, params: [String: JSValue], sessionId: String?, tracked: Bool = true
+    ) async throws -> JSValue {
         guard let channel, !isClosed else {
             throw CDPError.notConnected
         }
 
         let id = allocateID()
+        if stopsOverruns { inFlight[id] = (method, sessionId, tracked) }
         var message: [String: JSValue] = [
             "id": .number(id),
             "method": .string(method)
@@ -396,11 +418,68 @@ public actor CDPClient: CDPTransport {
     }
 
     private func failPendingWithTimeout(id: Int, method: String) {
-        removePending(id)?.resume(throwing: CDPError.timeout(method: method))
+        guard let continuation = removePending(id) else { return }
+        noteAbandoned(id)
+        continuation.resume(throwing: CDPError.timeout(method: method))
     }
 
     private func failPendingWithCancellation(id: Int) {
-        removePending(id)?.resume(throwing: CancellationError())
+        guard let continuation = removePending(id) else { return }
+        noteAbandoned(id)
+        continuation.resume(throwing: CancellationError())
+    }
+
+    // MARK: Overrun stop
+
+    /// A command's caller gave up before the browser answered. A page script among them is still
+    /// running (or queued) in the page: watch its session until the browser answers it.
+    private func noteAbandoned(_ id: Int) {
+        guard stopsOverruns, let entry = inFlight[id], entry.tracked, let sessionId = entry.sessionId,
+              OverrunStop.stoppableMethods.contains(entry.method) else { return }
+        abandoned[id] = sessionId
+        guard !stopping.contains(sessionId) else { return }
+        stopping.insert(sessionId)
+        Task { await self.stopOverrun(sessionId: sessionId) }
+    }
+
+    /// While an abandoned page script is outstanding on `sessionId`: if the page does not answer a
+    /// no-op within the check window, stop what is running there, and check again.
+    private func stopOverrun(sessionId: String) async {
+        defer { stopping.remove(sessionId) }
+        let started = Date()
+        while !isClosed, abandoned.values.contains(sessionId),
+              Date().timeIntervalSince(started) < OverrunStop.maxSeconds {
+            if await pageAnswers(sessionId: sessionId) { return }
+            // The abandoned script may have finished while the check waited.
+            guard !isClosed, abandoned.values.contains(sessionId) else { return }
+            _ = try? await dispatch(method: "Runtime.terminateExecution", params: [:],
+                                    sessionId: sessionId, tracked: false)
+            overrunStops += 1
+            let left = abandoned.values.filter { $0 == sessionId }.count
+            await agentLogger.info("[overrun] stopped a page script still running after its caller gave up "
+                + "(session \(sessionId), \(left) abandoned)")
+            try? await Task.sleep(nanoseconds: OverrunStop.pauseNanos)
+        }
+    }
+
+    /// Whether the page's main thread answers a no-op evaluate within ``OverrunStop/probeNanos``. The
+    /// check is queued behind the abandoned script, so an answer means that script is not running.
+    private func pageAnswers(sessionId: String) async -> Bool {
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                (try? await self.dispatch(
+                    method: "Runtime.evaluate",
+                    params: ["expression": .string("0"), "returnByValue": .bool(true)],
+                    sessionId: sessionId, tracked: false)) != nil
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: OverrunStop.probeNanos)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
     }
 
     public nonisolated func events() -> AsyncStream<CDPEvent> {
@@ -552,6 +631,8 @@ public actor CDPClient: CDPTransport {
             continuation.resume(throwing: CDPError.connectionClosed)
         }
         pending.removeAll()
+        inFlight.removeAll()
+        abandoned.removeAll()
         for continuation in eventContinuations.values {
             continuation.finish()
         }
@@ -562,6 +643,12 @@ public actor CDPClient: CDPTransport {
         guard let object = JSValue.parse(message), case .object = object else { return }
 
         if let id = object["id"]?.intValue {
+            // Answered, by result or by error ("Execution was terminated" after a stop): no longer
+            // running in the page.
+            if stopsOverruns {
+                inFlight.removeValue(forKey: id)
+                abandoned.removeValue(forKey: id)
+            }
             guard let continuation = removePending(id) else { return }
             if let error = object["error"], case .object = error {
                 let code = error["code"]?.intValue ?? -1
