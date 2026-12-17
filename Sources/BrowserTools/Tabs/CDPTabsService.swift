@@ -185,6 +185,13 @@ public final class CDPTabHandle: TabHandle, StepTraceTab {
         return StepTraceMarkdown(markdown: result.markdown, screenshotBase64: result.screenshot)
     }
 
+    /// The viewport alone: no walk, no animation-frame wait (an evaluate, which a busy page would hold).
+    public func captureTraceScreenshot() async throws -> String? {
+        try await withCDPDeadline(milliseconds: 8_000) {
+            try await self.domService.tab.getViewportBase64()
+        }
+    }
+
     /// Resolves an `aloha_id` to the serialized node from the DOM service's
     /// MOST RECENT snapshot — a pure read of the already-extracted cache: no CDP
     /// round-trip, no DOM re-extraction, so the step trace never perturbs the page or

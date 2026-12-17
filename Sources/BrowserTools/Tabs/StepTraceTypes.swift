@@ -30,9 +30,16 @@ public protocol StepTraceTab: Sendable {
     /// ``stableCSSSelector(for:)``).
     /// Returns `nil` when the id is unknown to the current snapshot.
     func traceDomNode(forAlohaId alohaId: String) -> DomNode?
+
+    /// The tab's viewport as base64 JPEG, WITHOUT a DOM walk: for a step whose page the tool's own
+    /// result already carries (``OneWalk``). Best-effort.
+    func captureTraceScreenshot() async throws -> String?
 }
 
 public extension StepTraceTab {
+    /// Default: no screenshot. A capture surface without a viewport records none.
+    func captureTraceScreenshot() async throws -> String? { nil }
+
     /// Default: no node data. A capture surface that cannot reach a DOM snapshot
     /// records a null selector rather than forcing every conformance to fake one.
     func traceDomNode(forAlohaId alohaId: String) -> DomNode? { nil }

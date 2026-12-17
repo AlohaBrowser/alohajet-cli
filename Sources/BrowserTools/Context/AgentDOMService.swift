@@ -388,7 +388,13 @@ public final class AgentDOMService {
         try throwIfAborted(signal)
         let script = domScriptProvider.buildDomTreeScript(highlight: highlight, focusInteractive: focusInteractive)
         let layer = tab.layer
-        let result = try await raceAbort(signal) { try await layer.executeJavaScript(script) }
+        let result: JSValue
+        if oneWalk {
+            let walk = sharedWalk(script, layer)
+            result = try await raceAbort(signal) { try await walk.value }
+        } else {
+            result = try await raceAbort(signal) { try await layer.executeJavaScript(script) }
+        }
         try throwIfAborted(signal)
         domRaw = result.arrayValue ?? []
         dom = domRaw.compactMap { parseDomNode($0) }
@@ -401,6 +407,17 @@ public final class AgentDOMService {
             dom = await sealedRegionProvider(dom)
         }
         return dom
+    }
+
+    /// ALOHAJET_ONE_WALK, read once per service: see ``OneWalk``.
+    let oneWalk = OneWalk.isEnabled()
+
+    /// This tab's walk in flight, shared under ALOHAJET_ONE_WALK.
+    let walkGate = WalkGate()
+
+    /// The walk of `script` already running on this tab, or a new one: see ``WalkGate``.
+    func sharedWalk(_ script: String, _ layer: TabLayer) -> Task<JSValue, Error> {
+        walkGate.walk(script) { try await layer.executeJavaScript(script) }
     }
 
     /// Returns the cached DOM, extracting it (without highlighting) when empty.
