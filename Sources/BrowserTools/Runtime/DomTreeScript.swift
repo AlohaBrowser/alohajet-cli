@@ -818,10 +818,29 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
     return "";
   }
 
+  // A REFERENCE CYCLE ENDS HERE. aria-labelledby / aria-describedby (and shadow children) are
+  // followed recursively, and the cache is filled only when an element FINISHES, so an element
+  // that references itself -- FedEx's rate page: input#package-details__quantity-0 names its own id
+  // -- or a longer loop recursed until the stack overflowed (~1,900 frames), on every walk. The
+  // overflow was swallowed by the try blocks below; what it cost was time: every level read the
+  // field's value, which that page hooks with a full stack capture, so the walk took 27-31 s.
+  // An element already being computed contributes nothing to itself: 1.9-2.2 s on the same page,
+  // and the same text for all 5,428 nodes. Without a cycle this never fires.
+  const comprehensiveTextActive = new Set();
   function getComprehensiveText(element) {
     if (!element) return "";
     const cached = comprehensiveTextCache.get(element);
     if (cached !== void 0) return cached;
+    if (comprehensiveTextActive.has(element)) return "";
+    comprehensiveTextActive.add(element);
+    try {
+      return computeComprehensiveText(element);
+    } finally {
+      comprehensiveTextActive.delete(element);
+    }
+  }
+
+  function computeComprehensiveText(element) {
     try {
       const tag = element.tagName ? element.tagName.toLowerCase() : "";
       if (tag === "style" || tag === "script" || tag === "code") return "";
