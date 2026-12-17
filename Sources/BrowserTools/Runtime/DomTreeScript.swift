@@ -30,6 +30,7 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
     let collectAllInteractive = focusInteractive
     let debug = false
     let sortableHeaders = sortableHeadersEnabled()
+    let walkBudget = WalkBudget.scriptLiteral()
     _ = highlight
     return #"""
 (() => {
@@ -202,6 +203,83 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
   // of every read silently mis-describes the page.
   const orderedIds = [];
   const takenAlohaIds = new Set();
+
+  // A WALK WITH A BUDGET (ALOHAJET_WALK_BUDGET; null when off). On a very large page the walk is a
+  // window around the visible area; on any page it stops when its time is spent. What it leaves out
+  // is one line per run of siblings, saying how much and what to do. See WalkBudget.swift.
+  const WALK_BUDGET = \#(walkBudget);
+  const walkStartedAt = performance.now();
+  const walkIsLarge = !!WALK_BUDGET && document.getElementsByTagName("*").length > WALK_BUDGET.largeElements;
+  let walkOutOfTime = false;
+  let walkCutCount = 0;
+
+  // Why `node` is left out of the read -- "late" (the time is spent), "above" / "below" (an element
+  // far from the visible area of a very large page) -- or null: walk it.
+  function walkCut(node) {
+    if (!WALK_BUDGET) return null;
+    if (!walkOutOfTime && performance.now() - walkStartedAt > WALK_BUDGET.maxMs) walkOutOfTime = true;
+    if (walkOutOfTime) return "late";
+    if (!walkIsLarge || node.nodeType !== Node.ELEMENT_NODE) return null;
+    let rect;
+    try { rect = node.getBoundingClientRect(); } catch { return null; }
+    if (!rect || (rect.width === 0 && rect.height === 0)) return null;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    if (rect.bottom < -WALK_BUDGET.screens * vh) return "above";
+    if (rect.top > (1 + WALK_BUDGET.screens) * vh) return "below";
+    return null;
+  }
+
+  // The one line that stands for `run` siblings left out of the read.
+  function walkCutLine(xpath, contextPath, run, why) {
+    walkCutCount++;
+    const what = run === 1 ? "1 more item" : `${run} more items`;
+    const text = why === "late"
+      ? `[${what} here not read: reading this page took longer than ${Math.round(WALK_BUDGET.maxMs / 1000)} s. Scroll to the part you need and read the page again.]`
+      : `[${what} ${why} this point not in this read: the page is very large, so only about ${WALK_BUDGET.screens} screens around the visible part are read. Scroll ${why === "below" ? "down" : "up"} and read the page again to see them.]`;
+    const descriptor = {
+      type: "TEXT_NODE",
+      text,
+      xpath: `${xpath || ""}/aloha-cut()[${walkCutCount}]`,
+      contextPath: [...(contextPath || [])],
+      bounds: null,
+      isVisible: true,
+      isInViewport: true,
+      isInteractive: false,
+      isTopElement: false,
+      isHighlighted: false,
+      children: [],
+      attributes: { "aloha-cut": why }
+    };
+    const id = alohaIdFor(descriptor, null);
+    nodeMap[id] = descriptor;
+    orderedIds.push(id);
+    return id;
+  }
+
+  // Walks `nodes` into `descriptor.children`. A run of siblings the budget leaves out becomes one
+  // line; `dedupe` keeps the caller's own rule of not adding an id twice.
+  function walkChildrenInto(descriptor, nodes, walk, xpath, contextPath, dedupe) {
+    let run = 0;
+    let why = null;
+    const flush = () => {
+      if (run) descriptor.children.push(walkCutLine(xpath, contextPath, run, why));
+      run = 0;
+      why = null;
+    };
+    for (const child of nodes) {
+      const childId = walk(child);
+      if (childId && childId.walkCut) {
+        if (why && why !== childId.walkCut) flush();
+        run++;
+        why = childId.walkCut;
+        continue;
+      }
+      if (!childId) continue;
+      flush();
+      if (!dedupe || !descriptor.children.includes(childId)) descriptor.children.push(childId);
+    }
+    flush();
+  }
 
   // THE ONLY PLACE AN ALOHA-ID COMES FROM. Read `identity` top to bottom; the first rung
   // that answers is what gets hashed:
@@ -1808,10 +1886,8 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
           .join(" ")
           .trim()
       };
-      for (const child of body.childNodes) {
-        const childId = walkNode(child, parentIframe, false, contextPath, "/body");
-        if (childId) descriptor.children.push(childId);
-      }
+      walkChildrenInto(descriptor, body.childNodes,
+        (child) => walkNode(child, parentIframe, false, contextPath, "/body"), "/body", contextPath, false);
       const id = alohaIdFor(descriptor, body);
       nodeMap[id] = descriptor;
       orderedIds.push(id);
@@ -1823,6 +1899,12 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
     }
 
     if (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.TEXT_NODE) return null;
+
+    // Left out by the budget: the caller's walkChildrenInto turns a run of these into one line.
+    if (WALK_BUDGET && (node.nodeType === Node.ELEMENT_NODE || (node.textContent || "").trim())) {
+      const cut = walkCut(node);
+      if (cut) return { walkCut: cut };
+    }
 
     if (node.nodeType === Node.TEXT_NODE) {
       const textNode = node;
@@ -2181,10 +2263,8 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
             else if (iframe.src) selector = `iframe[src="${iframe.src.replace(/[^\w-]/g, "\\$&")}"]`;
             else if (iframe.name) selector = `iframe[name="${iframe.name}"]`;
             const childContextPath = [...contextPath, { type: "iframe", selector }];
-            for (const child of iframeDoc.body.childNodes) {
-              const childId = walkNode(child, iframe, false, childContextPath, "/body");
-              if (childId) descriptor.children.push(childId);
-            }
+            walkChildrenInto(descriptor, iframeDoc.body.childNodes,
+              (child) => walkNode(child, iframe, false, childContextPath, "/body"), "/body", childContextPath, false);
           }
         } catch {}
       else if (
@@ -2194,24 +2274,20 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
         element.classList.contains("mce-content-body") ||
         (recurseTag === "body" && element.getAttribute("data-id")?.startsWith("mce_"))
       )
-        for (const child of element.childNodes) {
-          const childId = walkNode(child, parentIframe, highlighted, contextPath, xpath);
-          if (childId) descriptor.children.push(childId);
-        }
+        walkChildrenInto(descriptor, element.childNodes,
+          (child) => walkNode(child, parentIframe, highlighted, contextPath, xpath), xpath, contextPath, false);
       else {
         const el = element;
         if (el.shadowRoot) {
           descriptor.shadowRoot = true;
           const childContextPath = [...contextPath, { type: "shadowRoot", index: 0 }];
-          for (const child of el.shadowRoot.childNodes) {
-            const childId = walkNode(child, parentIframe, highlighted || inheritedHighlight, childContextPath, xpath);
-            if (childId) descriptor.children.push(childId);
-          }
+          walkChildrenInto(descriptor, el.shadowRoot.childNodes,
+            (child) => walkNode(child, parentIframe, highlighted || inheritedHighlight, childContextPath, xpath),
+            xpath, childContextPath, false);
         }
-        for (const child of element.childNodes) {
-          const childId = walkNode(child, parentIframe, highlighted || inheritedHighlight, contextPath, xpath);
-          if (childId && !descriptor.children.includes(childId)) descriptor.children.push(childId);
-        }
+        walkChildrenInto(descriptor, element.childNodes,
+          (child) => walkNode(child, parentIframe, highlighted || inheritedHighlight, contextPath, xpath),
+          xpath, contextPath, true);
       }
     }
 
