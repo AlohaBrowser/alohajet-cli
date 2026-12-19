@@ -1,0 +1,93 @@
+import Testing
+import Foundation
+import ToolABI
+@testable import BrowserTools
+
+/// ALOHAJET_READ_FILTER_SUMMARY and ALOHAJET_SLIDER_INPUT: the filters trailer built from walked nodes,
+/// and the slider receipt.
+@Suite(.serialized) struct FilterSummaryTests {
+
+    private func input(_ id: String, type: String, checked: Bool? = nil, value: String? = nil,
+                       attrs: [String: String] = [:], text: String? = nil, visible: Bool = true) -> DomNode {
+        var a = attrs
+        a["type"] = type
+        return DomNode(id: id, element: DomElement(tagName: "input", attributes: a),
+                       content: DomContent(comprehensiveText: text, inputData: DomInputData(type: type, value: value, checked: checked)),
+                       positioning: DomPositioning(isVisible: visible))
+    }
+
+    private func label(_ id: String, _ text: String, children: [String]) -> DomNode {
+        DomNode(id: id, element: DomElement(tagName: "label", textContent: text),
+                content: DomContent(comprehensiveText: text), children: children)
+    }
+
+    #if !os(Windows)
+    @Test func switchesAreOffUnlessSet() {
+        unsetenv(FilterSummary.environmentKey); unsetenv(SliderInput.environmentKey)
+        #expect(!FilterSummary.isEnabled())
+        #expect(!SliderInput.isEnabled())
+        setenv(FilterSummary.environmentKey, "1", 1); setenv(SliderInput.environmentKey, "on", 1)
+        #expect(FilterSummary.isEnabled())
+        #expect(SliderInput.isEnabled())
+        unsetenv(FilterSummary.environmentKey); unsetenv(SliderInput.environmentKey)
+    }
+    #endif
+
+    /// 515f2e58: the "M.2 2280" checkbox (styled away, its label visible) is listed with its state.
+    @Test func checkboxesChipsDropdownsAndSlidersAreListedOnFirst() {
+        let nodes: [DomNode] = [
+            label("L1", "M.2 2280", children: ["c1"]),
+            input("c1", type: "checkbox", checked: false, visible: false),
+            label("L2", "New", children: ["c2"]),
+            input("c2", type: "checkbox", checked: true, visible: false),
+            DomNode(id: "chip", element: DomElement(tagName: "button", attributes: ["aria-pressed": "true"], textContent: "Samsung"),
+                    content: DomContent(comprehensiveText: "Samsung")),
+            DomNode(id: "sort", element: DomElement(tagName: "select", attributes: ["aria-label": "Sort by"]),
+                    content: DomContent(optionData: DomOptionData(options: [
+                        DomSelectOption(text: "Best Match", selected: true), DomSelectOption(text: "Price Low to High")]))),
+            input("rng", type: "range", value: "40", attrs: ["min": "5", "max": "100", "aria-label": "Distance"]),
+            DomNode(id: "p", element: DomElement(tagName: "p", textContent: "Some text")),
+        ]
+        let out = FilterSummary.trailer(nodes, renderedInto: "view mentions c2 and sort")
+        let lines = out.split(separator: "\n").map(String.init)
+        #expect(lines.first?.hasPrefix("FILTERS AND SORT ON THIS PAGE") == true)
+        #expect(lines[1].contains("[on] New — c2") && !lines[1].contains("not in the view"))
+        #expect(lines[2].contains("[on] Samsung — chip") && lines[2].contains("[not in the view above]"))
+        #expect(out.contains("dropdown Sort by: Best Match — sort"))
+        #expect(out.contains("slider Distance: 40 (5–100) — rng"))
+        #expect(out.contains("[off] M.2 2280 — c1"))
+        #expect(out.firstRange(of: "[on] New")!.lowerBound < out.firstRange(of: "[off] M.2 2280")!.lowerBound, "on first, off last")
+        #expect(!out.contains("Some text"))
+    }
+
+    @Test func aPageWithoutControlsGetsNoTrailerAndTheListIsBounded() {
+        #expect(FilterSummary.trailer([DomNode(id: "p", element: DomElement(tagName: "p", textContent: "x"))], renderedInto: "") == "")
+        let many = (0..<50).flatMap { i in [label("l\(i)", "Brand \(i)", children: ["b\(i)"]), input("b\(i)", type: "checkbox", checked: false)] }
+        let out = FilterSummary.trailer(many, renderedInto: "")
+        #expect(out.split(separator: "\n").count == 1 + FilterSummary.maxLines + 1)
+        #expect(out.hasSuffix("(20 more not listed)"))
+    }
+
+    @Test func theSliderReceiptSaysWhatTheSliderHolds() throws {
+        let set: JSValue = .object([("range", .bool(true)), ("ok", .bool(true)), ("value", .string("50")),
+                                    ("min", .number(5)), ("max", .number(100)), ("asked", .number(50))])
+        let r = try #require(SliderInput.receipt(alohaId: "rng", set))
+        #expect(!r.isError)
+        #expect(r.output.hasPrefix("Set slider \"rng\" to 50, range 5–100."))
+        let snapped: JSValue = .object([("range", .bool(true)), ("ok", .bool(true)), ("value", .string("100")),
+                                        ("min", .number(5)), ("max", .number(100)), ("asked", .number(150))])
+        #expect(try #require(SliderInput.receipt(alohaId: "rng", snapped)).output.contains("(asked 150; that is the slider's nearest allowed value)"))
+        #expect(SliderInput.receipt(alohaId: "t", .object([("range", .bool(false))])) == nil, "not a slider: page_type as before")
+        #expect(SliderInput.receipt(alohaId: "t", nil) == nil)
+        let bad: JSValue = .object([("range", .bool(true)), ("ok", .bool(false)), ("why", .string("not a number")),
+                                    ("min", .number(0)), ("max", .number(10)), ("value", .string("3"))])
+        #expect(try #require(SliderInput.receipt(alohaId: "rng", bad)).isError)
+    }
+
+    @Test func theSliderScriptCarriesItsArgumentsAsData() {
+        let js = SliderInput.script(alohaId: "a\"b", text: "50 miles</script>")
+        #expect(js.contains(#"("a\"b", "50 miles<\/script>")"#))
+        #expect(js.contains("Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set"))
+        #expect(js.contains("new Event('change', { bubbles: true })"))
+    }
+}

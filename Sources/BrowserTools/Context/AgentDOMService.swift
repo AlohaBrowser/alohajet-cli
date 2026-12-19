@@ -1655,6 +1655,12 @@ public final class AgentDOMService {
             // bounded at twelve lines instead. See `formFieldTrailer`.
             let fields = Self.formFieldTrailer(nodes, renderedInto: markdown)
             if !fields.isEmpty { markdown += "\n" + fields }
+            // ALOHAJET_READ_FILTER_SUMMARY: the page's filters and sort with their state, after the
+            // cap on the same terms as the form-field trailer. See `FilterSummary`.
+            if FilterSummary.isEnabled() {
+                let filters = FilterSummary.trailer(nodes, renderedInto: markdown)
+                if !filters.isEmpty { markdown += "\n" + filters }
+            }
 
             var screenshot: String?
             var screenshotError: String?
