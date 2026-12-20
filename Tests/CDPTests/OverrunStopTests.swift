@@ -113,8 +113,11 @@ import ToolABI
 
         await abandonWork(client)
         #expect(await eventually { await client.abandonedCount == 0 }, "the stop must end the abandoned script")
-        #expect(await page.terminates == 1)
-        #expect(await client.overrunStops == 1)
+        // The fake page answers the abandoned call while the stop command is still returning, so the
+        // client's counter can trail the page's by a moment: wait for both (CI 50635731179 caught it).
+        #expect(await eventually { await page.terminates == 1 })
+        #expect(await eventually { await client.overrunStops == 1 })
+        #expect(await page.terminates == 1, "stopped once, not again")
         // And the page answers again.
         let after = try await client.send(method: "Runtime.evaluate", params: ["expression": .string("1")], sessionId: "session-1")
         #expect(after["code"] == nil)
