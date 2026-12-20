@@ -13,5 +13,10 @@ import Testing
         #expect(js.contains("input[type=password]"), "a form asking for a password is never exempt")
         #expect(js.contains("(form.getAttribute('method') || 'get').toLowerCase() === 'get'"))
         #expect(js.contains("catch (e) { return false; }"), "an error keeps the guard")
+        // Clicks that submit nothing (run 10: a second "View profile" link, a facet link, an expand
+        // button, a filter checkbox were refused as duplicate submissions).
+        #expect(js.contains("if (tag === 'a' && type !== 'submit') return true;"))
+        #expect(js.contains("(type === 'checkbox' || type === 'radio')"))
+        #expect(js.contains("el.hasAttribute('aria-expanded')"))
     }
 }
