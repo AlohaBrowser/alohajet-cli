@@ -69,8 +69,15 @@ import ToolABI
             let submitsAForm = stateBefore?.inForm == true && stateBefore?.submits == true
             let valuesBefore = (submittedForms.hasTyped(resolved.tab.id, scope: scope) || submitsAForm)
                 ? (await bridge.formValues() ?? "") : ""
-            let submitKey = valuesBefore.isEmpty
+            var submitKey = valuesBefore.isEmpty
                 ? "" : submissionKey(pageURL: urlBefore, values: valuesBefore)
+            // ALOHAJET_SEARCH_RESUBMIT: a search may be run again (``SearchResubmit``). Read only
+            // when the guard would otherwise look the click up, so the hot path pays nothing more.
+            if !submitKey.isEmpty, SearchResubmit.isEnabled() {
+                var probe: JSValue?
+                do { probe = try await bridge.backend.evaluateViaCdp(SearchResubmit.script(alohaId: alohaId)) } catch { probe = nil }
+                if case .bool(true)? = probe { submitKey = "" }
+            }
             if !submitKey.isEmpty,
                let refusal = duplicateSubmitRefusal(alreadyAt: submittedForms.result(for: submitKey, scope: scope)) {
                 // Named like every other resolved return: a refused click still happened on a page.
