@@ -70,6 +70,28 @@ public enum FilterSummary {
         return squash(a["name"] ?? a["value"])
     }
 
+    /// A dropdown's name WITHOUT its options: a `<select>`'s own text is every option it holds ("ID State
+    /// AK AL AR AS AZ ..." in run 8's reads). Its name attributes, else its label's text with the option
+    /// texts taken out, else nothing.
+    static func selectLabel(_ node: DomNode, options: [DomSelectOption], parentOf: [String: DomNode]) -> String {
+        let a = node.element.attributes
+        for candidate in [a["aria-label"], a["title"]] {
+            let s = squash(candidate)
+            if !s.isEmpty { return s }
+        }
+        if let parent = parentOf[node.id] {
+            var text = parent.content.comprehensiveText ?? parent.element.textContent ?? ""
+            for option in options {
+                for piece in [option.text, option.value].compactMap({ $0 }) where !piece.isEmpty {
+                    text = text.replacingOccurrences(of: piece, with: " ")
+                }
+            }
+            let s = squash(text)
+            if !s.isEmpty { return s }
+        }
+        return squash(a["name"] ?? a["id"])
+    }
+
     static func entry(_ node: DomNode, parentOf: [String: DomNode]) -> Entry? {
         guard !node.id.isEmpty else { return nil }
         let a = node.element.attributes
@@ -86,7 +108,7 @@ public enum FilterSummary {
         }
         if tag == "select", let options = node.content.optionData?.options, !options.isEmpty {
             let chosen = options.filter(\.selected).map { squash($0.text ?? $0.value) }.joined(separator: ", ")
-            return Entry(kind: .choice, text: "dropdown \(label(node, parentOf: parentOf)): \(chosen.isEmpty ? "(none)" : chosen)", id: node.id)
+            return Entry(kind: .choice, text: "dropdown \(selectLabel(node, options: options, parentOf: parentOf)): \(chosen.isEmpty ? "(none)" : chosen)", id: node.id)
         }
         var on: Bool?
         if tag == "input", type == "checkbox" || type == "radio" {

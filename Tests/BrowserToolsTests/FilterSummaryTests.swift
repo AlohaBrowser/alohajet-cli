@@ -54,6 +54,15 @@ import ToolABI
         #expect(lines[1].contains("[on] New — c2") && !lines[1].contains("not in the view"))
         #expect(lines[2].contains("[on] Samsung — chip") && lines[2].contains("[not in the view above]"))
         #expect(out.contains("dropdown Sort by: Best Match — sort"))
+        // A dropdown is named without its options.
+        let wrapped = FilterSummary.trailer([
+            DomNode(id: "lab", element: DomElement(tagName: "label", textContent: "State AK AL AR"),
+                    content: DomContent(comprehensiveText: "State AK AL AR"), children: ["st"]),
+            DomNode(id: "st", element: DomElement(tagName: "select", textContent: "AK AL AR"),
+                    content: DomContent(comprehensiveText: "AK AL AR", optionData: DomOptionData(options: [
+                        DomSelectOption(text: "AK"), DomSelectOption(text: "AL", selected: true), DomSelectOption(text: "AR")]))),
+        ], renderedInto: "")
+        #expect(wrapped.contains("dropdown State: AL — st"))
         #expect(out.contains("slider Distance: 40 (5–100) — rng"))
         #expect(out.contains("[off] M.2 2280 — c1"))
         #expect(out.firstRange(of: "[on] New")!.lowerBound < out.firstRange(of: "[off] M.2 2280")!.lowerBound, "on first, off last")
@@ -87,7 +96,8 @@ import ToolABI
     @Test func theSliderScriptCarriesItsArgumentsAsData() {
         let js = SliderInput.script(alohaId: "a\"b", text: "50 miles</script>")
         #expect(js.contains(#"("a\"b", "50 miles<\/script>")"#))
-        #expect(js.contains("Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set"))
+        #expect(js.contains("Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value').set"))
+        #expect(js.contains("n.shadowRoot"), "the slider is looked up through open shadow roots")
         #expect(js.contains("new Event('change', { bubbles: true })"))
     }
 }
