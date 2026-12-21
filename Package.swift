@@ -37,7 +37,7 @@ let package = Package(
         // must name the same version forever — the second one to move breaks the
         // resolve for everyone. `from:` is satisfied by such a pin and does not have
         // to be edited in lockstep when it moves.
-        .package(url: "https://github.com/modelcontextprotocol/swift-sdk", from: "0.12.1"),
+        .package(url: "https://github.com/modelcontextprotocol/swift-sdk", from: "1.0.0"),
     ],
     targets: [
         // The tool ABI plus the two value types every layer exchanges
