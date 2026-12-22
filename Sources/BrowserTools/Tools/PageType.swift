@@ -122,9 +122,11 @@ import ToolABI
             // Which element this was, in replayable terms — resolved before the action, since typing can
             // re-render the form and the snapshot would then hold a different node. See `PageToolReceipt`.
             var selectorNote = await PageToolReceipt.liveNote(alohaId: alohaId, tab: resolved.cdpTab, bridge: bridge, tool: "page_type")
-            // ALOHAJET_SLIDER_INPUT: a native range input takes the number in `text` (``SliderInput``).
-            if SliderInput.isEnabled() {
-                let script = SliderInput.script(alohaId: alohaId, text: text)
+            // ALOHAJET_SLIDER_INPUT: a native range input takes the number in `text`; ALOHAJET_SLIDER_ARIA: so
+            // does a custom role=slider handle (``SliderInput``).
+            if SliderInput.isEnabled() || SliderInput.isAriaEnabled() {
+                let script = SliderInput.script(alohaId: alohaId, text: text,
+                                                native: SliderInput.isEnabled(), aria: SliderInput.isAriaEnabled())
                 var probe: JSValue?
                 do { probe = try await bridge.backend.evaluateViaCdp(script) } catch { probe = nil }
                 if let slider = SliderInput.receipt(alohaId: alohaId, probe) {

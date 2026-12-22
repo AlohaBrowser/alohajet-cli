@@ -95,9 +95,43 @@ import ToolABI
 
     @Test func theSliderScriptCarriesItsArgumentsAsData() {
         let js = SliderInput.script(alohaId: "a\"b", text: "50 miles</script>")
-        #expect(js.contains(#"("a\"b", "50 miles<\/script>")"#))
+        #expect(js.contains(#"("a\"b", "50 miles<\/script>", true, false)"#))
         #expect(js.contains("Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value').set"))
         #expect(js.contains("n.shadowRoot"), "the slider is looked up through open shadow roots")
         #expect(js.contains("new Event('change', { bubbles: true })"))
+        #expect(!js.contains("async function ariaSlider"), "custom sliders only with ALOHAJET_SLIDER_ARIA")
     }
+
+    /// ALOHAJET_SLIDER_ARIA (c801d1c9, Steam's two-handle playtime slider): the routine checked in Chrome on four
+    /// mock sliders and on Steam's live one is in the script, keys carry keyCode for jQuery UI, drag is the fallback.
+    @Test func aCustomSliderIsSetByKeysThenByDrag() {
+        let js = SliderInput.script(alohaId: "h", text: "100", native: false, aria: true)
+        #expect(js.contains("async function ariaSlider(el, text)"))
+        #expect(js.contains("return ARIA ? await ariaSlider(el, text) : { range: false };"))
+        #expect(js.contains("Object.defineProperty(ev, 'keyCode'"), "older widget libraries read keyCode only")
+        #expect(js.contains("new PointerEvent(type, init)"), "a slider that ignores keys is dragged")
+        #expect(js.hasSuffix(#"("h", "100", false, true)"#))
+    }
+
+    @Test func theReceiptSaysHowACustomSliderWasSet() throws {
+        let keys: JSValue = .object([("range", .bool(true)), ("aria", .bool(true)), ("ok", .bool(true)), ("value", .number(100)),
+                                     ("min", .number(0)), ("max", .number(100)), ("asked", .number(100)), ("via", .string("keyboard"))])
+        #expect(try #require(SliderInput.receipt(alohaId: "h", keys)).output.hasPrefix("Set slider \"h\" to 100 with the keyboard, range 0–100."))
+        let drag: JSValue = .object([("range", .bool(true)), ("aria", .bool(true)), ("ok", .bool(true)), ("value", .number(42)),
+                                     ("min", .number(0)), ("max", .number(50)), ("asked", .number(42)), ("via", .string("drag"))])
+        #expect(try #require(SliderInput.receipt(alohaId: "c", drag)).output.contains("to 42 by dragging its handle, range 0–50."))
+    }
+
+    #if !os(Windows)
+    @Test func theFilterListSaysACustomSliderCanBeTypedOnlyWithTheSwitch() {
+        let handle = DomNode(id: "h", element: DomElement(tagName: "span", attributes: [
+            "role": "slider", "aria-label": "Playtime", "aria-valuenow": "0", "aria-valuemin": "0", "aria-valuemax": "100"]))
+        unsetenv(SliderInput.ariaEnvironmentKey)
+        #expect(FilterSummary.trailer([handle], renderedInto: "").contains("slider Playtime: 0 (0–100) — h"))
+        #expect(!FilterSummary.trailer([handle], renderedInto: "").contains("page_type"))
+        setenv(SliderInput.ariaEnvironmentKey, "1", 1)
+        #expect(FilterSummary.trailer([handle], renderedInto: "").contains("slider Playtime: 0 (0–100); set it with page_type text=<number> — h"))
+        unsetenv(SliderInput.ariaEnvironmentKey)
+    }
+    #endif
 }

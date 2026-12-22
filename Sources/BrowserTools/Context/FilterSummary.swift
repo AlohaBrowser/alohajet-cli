@@ -103,7 +103,8 @@ public enum FilterSummary {
             let value = node.content.inputData?.value ?? a["aria-valuetext"] ?? a["aria-valuenow"] ?? a["value"] ?? "?"
             let lo = a["min"] ?? a["aria-valuemin"] ?? "", hi = a["max"] ?? a["aria-valuemax"] ?? ""
             let range = lo.isEmpty && hi.isEmpty ? "" : " (\(lo)–\(hi))"
-            let how = tag == "input" && SliderInput.isEnabled() ? "; set it with page_type text=<number>" : ""
+            let settable = tag == "input" ? SliderInput.isEnabled() : SliderInput.isAriaEnabled()
+            let how = settable ? "; set it with page_type text=<number>" : ""
             return Entry(kind: .choice, text: "slider \(label(node, parentOf: parentOf)): \(squash(value))\(range)\(how)", id: node.id)
         }
         if tag == "select", let options = node.content.optionData?.options, !options.isEmpty {
