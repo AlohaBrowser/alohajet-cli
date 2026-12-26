@@ -108,6 +108,9 @@ import ToolABI
             // Measured: 19 WebArena rows died on "Refused to evaluate a string as JavaScript ...
             // 'unsafe-eval'", every one of them on reddit, whose Postmill ships
             // script-src 'self' 'unsafe-inline'.
+            // ALOHAJET_CLICK_SETTLE: count the requests the click starts -- see ClickSettle.
+            let requestWatch = await ClickSettle.begin(resolved.cdpTab)
+            let clickedAt = Date()
             let result = await bridge.executeAgentCode(script, compile: .inline)
             // AFTER the page has had a bounded chance to move. Read straight away this was the URL
             // before the navigation committed, so the receipt asserted "did NOT navigate" about a page
@@ -118,8 +121,10 @@ import ToolABI
             let clickLanded = !result.isError
                 && (result.pendingResults.first(where: { $0.type == route.pendingType })?.success ?? false)
             let settled = clickLanded
-                ? await bridge.settledPage(after: urlBefore, generationBefore: generationBefore)
+                ? await bridge.settledPage(after: urlBefore, generationBefore: generationBefore,
+                                           watch: requestWatch, startedAt: clickedAt)
                 : SettledPage(url: urlBefore, newDocument: false)
+            requestWatch?.stop()
             let urlAfter = settled.url
             // Read -- and stop -- the watch on every path; a navigation took its document with it.
             let effect = watching ? await bridge.clickEffects() : nil

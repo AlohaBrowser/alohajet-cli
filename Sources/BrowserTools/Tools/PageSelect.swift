@@ -46,6 +46,8 @@ import ToolABI
             // Which element this was, in replayable terms — before the action, since selecting an option
             // commonly re-renders dependent controls. See `PageToolReceipt`.
             let selectorNote = await PageToolReceipt.liveNote(alohaId: alohaId, tab: resolved.cdpTab, bridge: bridge, tool: "page_select")
+            let requestWatch = await ClickSettle.begin(resolved.cdpTab)
+            let selectedAt = Date()
             let result = await bridge.selectOptionById(alohaId, text: text, index: index)
             // A select-only form is a filled form: arm `page_click`'s duplicate-submit read for this
             // tab the way `page_type` does. See `SubmittedForms`.
@@ -59,7 +61,9 @@ import ToolABI
             // exactly what a rejected id or a missing option does. Polling first would add that
             // window to every failed call for a value nothing reads.
             let settled = result.isError ? SettledPage(url: urlBefore, newDocument: false)
-                : await bridge.settledPage(after: urlBefore, generationBefore: generationBefore)
+                : await bridge.settledPage(after: urlBefore, generationBefore: generationBefore,
+                                           watch: requestWatch, startedAt: selectedAt)
+            requestWatch?.stop()
             let receipt = RawToolResult(
                 output: result.isError ? result.output
                     : result.output

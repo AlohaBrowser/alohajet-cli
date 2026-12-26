@@ -183,6 +183,8 @@ import ToolABI
                 // whole reason to send the page back.
                 return resolved.tab.naming(await withPageSnapshot(receipt, context, resolved))
             }
+            let requestWatch = await ClickSettle.begin(resolved.cdpTab)
+            let submittedAt = Date()
             let submitResult = await bridge.pressKeys("Enter")
             if submitResult.isError {
                 // The typing LANDED before the Enter failed, so the page has changed and the model
@@ -196,7 +198,8 @@ import ToolABI
             // AFTER the Enter, which is the action that navigates. Read before it — as this was —
             // the receipt reports the URL from before the submit, so a form submission that worked
             // is announced as "The page did NOT navigate" every single time.
-            let settled = await bridge.settledPage(after: urlBefore, generationBefore: generationBefore)
+            let settled = await bridge.settledPage(after: urlBefore, generationBefore: generationBefore,
+                                                   watch: requestWatch, startedAt: submittedAt)
             // A form that was SUBMITTED is the one type whose result matters most, and it was the
             // one branch sending no page at all: `type(submit: true)` returned 230 characters of
             // receipt and nothing else. Measured over 579 distinct `page_type` calls in WebArena
@@ -302,6 +305,8 @@ import ToolABI
                                             isError: nil)
                 return await withPageSnapshot(receipt, context, resolved)
             }
+            let requestWatch = await ClickSettle.begin(resolved.cdpTab)
+            let submittedAt = Date()
             let submitResult = await bridge.pressKeys("Enter")
             if submitResult.isError {
                 // Same as the single-field branch: the fields were filled, the page changed, and the
@@ -314,7 +319,8 @@ import ToolABI
             }
             // Settled, like the single-field submit above: the Enter is what navigates, and an
             // immediate read names the page the form was submitted from.
-            let submitted = await bridge.settledPage(after: urlBefore, generationBefore: generationBefore)
+            let submitted = await bridge.settledPage(after: urlBefore, generationBefore: generationBefore,
+                                                     watch: requestWatch, startedAt: submittedAt)
             // WHICH FIELD THE ENTER WENT INTO. With two or more `[selector=…]` groups in the fields
             // list and one `[submitted=enter]` at the end, a mint could not bind the submit to a
             // field (agent run osm-form-r2, 2026-09-23: it distilled `submit form` and refused
