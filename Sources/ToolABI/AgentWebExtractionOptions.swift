@@ -42,19 +42,31 @@ public nonisolated struct AgentWebExtractionOptions: Sendable, Equatable {
     /// needs — the way a coding agent reads a large source file. An experiment: baseline OFF, so
     /// the OFF path is byte-identical, and `.enriched` does not turn it on; a host sets it.
     public var pageOutline: Bool
+    /// Read each `<pre>` as one fenced code block, its lines as the page shows them and each
+    /// control in it in its place in the line (``DomSerializeOptions/codeBlocks``).
+    ///
+    /// Baseline OFF, so the OFF path is byte-identical: the walk reads a `<pre>` node by node, no
+    /// page text is escaped, and nothing the read hands on -- the whitespace pass, the observation
+    /// cap, the outline, `manage_tabs`'s description of the view -- takes a line for code.
+    /// A host that turns it on must carry the node field the block's text rides on
+    /// (`DomContent.preformatted`) through any pass of its own over the nodes, or every `<pre>`
+    /// reads empty.
+    public var codeBlocks: Bool
 
     public init(
         cleanDom: Bool = false,
         extractSiteJson: Bool = false,
         defaultIncludeScreenshot: Bool = true,
         batchHints: Bool = false,
-        pageOutline: Bool = false
+        pageOutline: Bool = false,
+        codeBlocks: Bool = false
     ) {
         self.cleanDom = cleanDom
         self.extractSiteJson = extractSiteJson
         self.defaultIncludeScreenshot = defaultIncludeScreenshot
         self.batchHints = batchHints
         self.pageOutline = pageOutline
+        self.codeBlocks = codeBlocks
     }
 
     /// The all-baseline carrier (every improvement OFF, screenshot default `true`).
@@ -68,6 +80,7 @@ public nonisolated struct AgentWebExtractionOptions: Sendable, Equatable {
         DomSerializeOptions(
             includeUrls: includeUrls,
             cleanDom: cleanDom,
-            extractSiteJson: extractSiteJson)
+            extractSiteJson: extractSiteJson,
+            codeBlocks: codeBlocks)
     }
 }

@@ -182,6 +182,12 @@ func resolveIncludeScreenshot(explicit: Bool?, default fallback: Bool) -> Bool {
     explicit ?? fallback
 }
 
+/// How a read's code blocks read, said after the view's description on a page that holds one: a
+/// `<pre>` is one fenced block, each control in it in its place in the line with its id, and page
+/// text that would look like a fence is escaped. Only a read that asked for code blocks says it
+/// (``DomSerializeOptions/codeBlocks``): any other prints neither a block nor an escape.
+let codeBlockSentence = " A ``` fenced block is the page's code as it shows it, each control in it carrying its {aloha-id} marker in place in the line; a line starting with \\``` is page text, not a fence."
+
 struct ManageTabsActionContext {
     let sessionId: String
     let toolCallId: String
@@ -338,7 +344,11 @@ private func readPageBody(_ tab: TabHandle, _ tabsWindow: TabsWindow, _ ctx: Man
             let outline = ctx.webExtractionOptions.pageOutline
                 ? await snapshotAndOutline(tab, interactResult, serializeOptions, ctx,
                                            inUse: takenIntoUse || isInUse(tab, tabsModel, ctx)) : nil
+            // A page holding a code block (or page text escaped so it opens none) says how one
+            // reads; every other page, and every page of a read that did not ask for blocks,
+            // reads as it did.
             sections.append("Interactive view: the page rendered as structural markdown — # headings, - list items, [text](href) links, | a | b | table rows, and plain paragraphs. Content is clean and id-free; every actionable element (link, button, input, select, landmark) carries a trailing {aloha-id=\"ID\" tag} marker. Use that id with page_click, page_type, page_select and get_text; to act on a row or a card, use the id on its own link or button trailer. The page tools address the tab currently in use — manage_tabs open and manage_tabs use both set it. Cross-origin iframe internals (payment widgets, embedded auth) cannot be inspected and carry no inner ids; do not read payment values back out."
+                + (serializeOptions.codeBlocks && readHoldsCodeFenceLines(interactResult.markdown) ? codeBlockSentence : "")
                 + (outline == nil ? "" : " This page was too long to show whole, so below is its outline and first lines; page_grep finds any text or element on it and page_read shows any of its lines or sections."))
 
             if let outline {

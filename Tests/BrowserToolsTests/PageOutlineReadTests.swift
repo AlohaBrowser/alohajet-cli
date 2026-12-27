@@ -24,6 +24,27 @@ struct PageOutlineReadPathTests {
         #expect(await legacy.read(outline: false) == output)
     }
 
+    /// A page holding a code block, or a line escaped so it opens none, says how one reads, after
+    /// the view's description; every other page reads as it did, one with three backticks in the
+    /// middle of a sentence too. Only a read that asked for code blocks says it: on any other a
+    /// line that starts with three backticks is page text, as it was before blocks.
+    @Test func aPageWithCodeSaysHowItReads() async {
+        for (page, says) in [
+            ("# Code\n```\nx = 1\n```\nAfter the block.", true),
+            ("# Ticks\n\\```js is page text", true),
+            ("# Ticks\nTo start a block, type ``` and then the language name.", false),
+        ] {
+            for codeBlocks in [true, false] {
+                let rig = OutlineRig(page: ScriptedPage(page: page))
+                let output = await rig.read(outline: false, codeBlocks: codeBlocks)
+                let row = renderedTabRow(rig.tab, rig.window, rig.actionContext(outline: false, codeBlocks: codeBlocks))
+                #expect(output == row + "\n" + interactiveViewParagraph + (says && codeBlocks ? codeBlockSentence : "") + "\n\n"
+                        + wrapInteractivePageMarkdown(page), "\(output)")
+            }
+        }
+        #expect(codeBlockSentence.contains("\\```"))
+    }
+
     @Test func aSmallPageIsShownWholeAndStillStored() async {
         let page = "# Small\nJust a few lines.\n[More] {aloha-id=\"7f00-0003\" a}"
         let rig = OutlineRig(page: ScriptedPage(page: page))

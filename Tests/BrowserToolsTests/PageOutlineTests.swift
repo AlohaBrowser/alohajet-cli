@@ -8,9 +8,9 @@ import ToolABI
 // heading the walker promoted, `| a | b |` rows with a `| --- |` line only under a header row,
 // and landmark opening lines with no closing line.
 
-func pageSnapshot(_ lines: [String], version: Int = 1) -> PageSnapshot {
+func pageSnapshot(_ lines: [String], version: Int = 1, codeBlocks: Bool = false) -> PageSnapshot {
     PageSnapshot(version: version, url: "https://shop.example/catalog", title: "Catalog",
-                 text: lines.joined(separator: "\n"), fingerprint: nil, serializeOptions: DomSerializeOptions())
+                 text: lines.joined(separator: "\n"), fingerprint: nil, serializeOptions: DomSerializeOptions(codeBlocks: codeBlocks))
 }
 
 /// `count` lines of filler prose, each `width` characters.

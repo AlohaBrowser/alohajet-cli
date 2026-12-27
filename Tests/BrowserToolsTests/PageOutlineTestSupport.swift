@@ -121,10 +121,10 @@ import ToolABI
         window.model.handles = [tab]
     }
 
-    func actionContext(outline: Bool) -> ManageTabsActionContext {
+    func actionContext(outline: Bool, codeBlocks: Bool = false) -> ManageTabsActionContext {
         ManageTabsActionContext(
             sessionId: sessionId, toolCallId: "call-1", session: session, abortSignal: nil,
-            webExtractionOptions: AgentWebExtractionOptions(pageOutline: outline))
+            webExtractionOptions: AgentWebExtractionOptions(pageOutline: outline, codeBlocks: codeBlocks))
     }
 
     func toolContext(outline: Bool = true) -> ToolExecutionContext {
@@ -138,8 +138,8 @@ import ToolABI
             suspend: { _ in nil })
     }
 
-    func read(outline: Bool) async -> String {
-        let result = await manageTabsRead(tab.id, window, actionContext(outline: outline), false)
+    func read(outline: Bool, codeBlocks: Bool = false) async -> String {
+        let result = await manageTabsRead(tab.id, window, actionContext(outline: outline, codeBlocks: codeBlocks), false)
         return result.output ?? ""
     }
 

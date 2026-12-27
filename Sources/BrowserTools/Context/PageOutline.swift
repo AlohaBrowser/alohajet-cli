@@ -17,6 +17,10 @@ import Foundation
 // only say where a region STARTS; they stand in for sections only on a page with no headings.
 // Tables have no boundaries either: a block of `|` rows, with the link and button lines of their
 // cells printed between the rows.
+//
+// A code block's lines are code (``fencedLineMask``): a `# comment` in a listing is no heading, a
+// `|` line of an ASCII diagram no row. Its controls are still the page's elements and are counted.
+// Only a read that asked for code blocks has any: on any other no line is code.
 
 /// The sections, tables and element counts of one snapshot's lines.
 struct PageStructure: Equatable {
@@ -98,8 +102,11 @@ struct PageStructure: Equatable {
     let sectionsAreLandmarks: Bool
     let tables: [Table]
     let elements: ElementCounts
+    /// Whether any line is code: a heading search over the lines then finds code comments too.
+    let hasCodeBlocks: Bool
 
-    init(lines: [String]) {
+    /// `codeBlocks` is the read's (``DomSerializeOptions/codeBlocks``).
+    init(lines: [String], codeBlocks: Bool = false) {
         lineCount = lines.count
         var prefix = [0]
         prefix.reserveCapacity(lines.count + 1)
@@ -109,8 +116,12 @@ struct PageStructure: Equatable {
         var headings: [(line: Int, level: Int, title: String, promoted: Bool)] = []
         var landmarks: [(line: Int, title: String)] = []
         var counts = ElementCounts()
+        let fenced = codeBlocks ? fencedLineMask(lines) : [Bool](repeating: false, count: lines.count)
+        hasCodeBlocks = fenced.contains(true)
         for (index, line) in lines.enumerated() {
-            if let heading = PageStructure.heading(line) {
+            if fenced[index] {
+                // Code: no heading, no landmark.
+            } else if let heading = PageStructure.heading(line) {
                 headings.append((index + 1, heading.level, heading.title, !line.hasPrefix("#")))
             } else if PageStructure.isLandmark(line) {
                 landmarks.append((index + 1, line.trimmingCharacters(in: .whitespaces)))
@@ -153,7 +164,7 @@ struct PageStructure: Equatable {
             }
             sectionsAreLandmarks = !landmarks.isEmpty
         }
-        tables = PageStructure.tables(lines)
+        tables = PageStructure.tables(lines, fenced: fenced)
     }
 
     /// The innermost section holding `line`: the last one that starts at or before it. A later
@@ -314,23 +325,54 @@ struct PageStructure: Equatable {
     /// as a complete table: it says where that row is (``Table/continuesAt``).
     ///
     /// A block of fewer than two rows is not a table.
-    static func tables(_ lines: [String]) -> [Table] {
+    ///
+    /// A code block is never a row (`fenced`, ``fencedLineMask``). Right under a row it counts as
+    /// one plain line however long it is: code in a cell prints as a block below its row, and the
+    /// table goes on after it, to a row of the same shape. A block anywhere else ends the table.
+    static func tables(_ lines: [String], fenced: [Bool]? = nil) -> [Table] {
+        let fenced = fenced ?? fencedLineMask(lines)
+        func isRow(_ index: Int) -> Bool { !fenced[index] && isTableRow(lines[index]) }
         var tables: [Table] = []
         var index = 0
         while index < lines.count {
-            guard isTableRow(lines[index]) else { index += 1; continue }
+            guard isRow(index) else { index += 1; continue }
             let start = index
             var last = index
             var lastRow = lines[index]
+            var lastRowAt = index
             var plain = 0
             var gapLines = 0
             var cutAt: Int?
             var probe = index + 1
             while probe < lines.count {
                 let line = lines[probe]
+                if fenced[probe] {
+                    var after = probe
+                    while after < lines.count, fenced[after] { after += 1 }
+                    // Only a block hanging right under a row -- nothing but the row's own lines
+                    // between -- is code in a cell; one after words of the page's own is an
+                    // example below the table, and ends it. So does a table of another shape, or
+                    // with a header of its own, right after the block: a header row after one
+                    // that was none. In a key/value table every row is a header row (a <th> on
+                    // each), and the next one is just its next row.
+                    func isHeader(_ row: Int) -> Bool {
+                        row + 1 < lines.count && !fenced[row + 1] && isSeparatorRow(lines[row + 1])
+                    }
+                    let anotherTable = after < lines.count && isTableRow(lines[after])
+                        && (tableCells(lines[after]).count != tableCells(lastRow).count || (isHeader(after) && !isHeader(lastRowAt)))
+                    if plain > 0 || anotherTable { cutAt = probe; break }
+                    gapLines += 1
+                    plain += 1
+                    if gapLines > maxTableGapLines { cutAt = probe; break }
+                    probe = after
+                    continue
+                }
                 if isTableRow(line) {
                     last = probe
-                    if !isSeparatorRow(line) { lastRow = line }
+                    if !isSeparatorRow(line) {
+                        lastRow = line
+                        lastRowAt = probe
+                    }
                     plain = 0
                     gapLines = 0
                 } else if heading(line) != nil {
@@ -342,10 +384,10 @@ struct PageStructure: Equatable {
                 }
                 probe += 1
             }
-            let rowIndices = (start...last).filter { isTableRow(lines[$0]) }
+            let rowIndices = (start...last).filter(isRow)
             let dataRows = rowIndices.filter { !isSeparatorRow(lines[$0]) }
             if dataRows.count >= 2 {
-                let headed = dataRows.filter { $0 + 1 <= last && isSeparatorRow(lines[$0 + 1]) }
+                let headed = dataRows.filter { $0 + 1 <= last && isRow($0 + 1) && isSeparatorRow(lines[$0 + 1]) }
                 let header = headed.first ?? dataRows[0]
                 // The header row names the columns; it is not one of the rows. Unless every row
                 // is a header row -- a key/value table with a <th> on each row -- which has none.
@@ -353,7 +395,7 @@ struct PageStructure: Equatable {
                 tables.append(Table(
                     number: tables.count + 1, startLine: start + 1, endLine: last + 1,
                     headerLine: header + 1, columns: tableCells(lines[header]), rows: rows,
-                    continuesAt: cutAt.flatMap { continuation(of: lastRow, in: lines, from: $0) }))
+                    continuesAt: cutAt.flatMap { continuation(of: lastRow, in: lines, from: $0, fenced: fenced) }))
             }
             index = last + 1
         }
@@ -368,15 +410,18 @@ struct PageStructure: Equatable {
     }
 
     /// The 1-based line of the next row shaped like `row` -- as many cells, and not a header row
-    /// of its own -- within ``maxTableGapLines`` lines of `from` and before any heading.
-    static func continuation(of row: String, in lines: [String], from: Int) -> Int? {
+    /// of its own -- within ``maxTableGapLines`` lines of `from` and before any heading. Lines of
+    /// code are neither.
+    static func continuation(of row: String, in lines: [String], from: Int, fenced: [Bool]? = nil) -> Int? {
+        let fenced = fenced ?? fencedLineMask(lines)
         let cells = tableCells(row).count
         var probe = from
         while probe < lines.count, probe - from <= maxTableGapLines {
             let line = lines[probe]
+            if fenced[probe] { probe += 1; continue }
             if heading(line) != nil { return nil }
             if isTableRow(line) {
-                let isHeader = probe + 1 < lines.count && isSeparatorRow(lines[probe + 1])
+                let isHeader = probe + 1 < lines.count && !fenced[probe + 1] && isSeparatorRow(lines[probe + 1])
                 guard !isSeparatorRow(line), !isHeader, tableCells(line).count == cells else { return nil }
                 return probe + 1
             }
@@ -525,8 +570,12 @@ enum PageOutline {
         var lines = [structure.sectionsAreLandmarks ? "Sections (no headings; page regions instead) (lines, size):" : "Sections (lines, size):"]
         var used = lines[0].count + 1
         var shown = 0
+        // On a page with code the heading pattern below also finds its `#` comment lines: said, so
+        // such a match is not taken for a heading.
+        let codeNote = structure.hasCodeBlocks && !structure.sectionsAreLandmarks
+            ? " (on this page also `#` lines inside ``` code blocks, which are code, not headings)" : ""
         // Leave room for the line that says what was left out.
-        let noteRoom = 160
+        let noteRoom = 160 + codeNote.count
         for section in listed {
             let indent = String(repeating: " ", count: 2 + 2 * max(0, section.level - minLevel))
             let title = section.displayTitle(limit: maxTitleChars)
@@ -542,7 +591,7 @@ enum PageOutline {
                 lines.append("  … \(leftOut) more regions not listed; page_read section=\"§N\" reads any of them")
             } else {
                 lines.append("  … \(leftOut) more headings not listed; page_grep with regex:true and the pattern "
-                    + "^#|\" h[1-6]\\} lists every heading, and page_read section=\"§N\" reads any of them")
+                    + "^#|\" h[1-6]\\} lists every heading\(codeNote), and page_read section=\"§N\" reads any of them")
             }
         }
         return lines

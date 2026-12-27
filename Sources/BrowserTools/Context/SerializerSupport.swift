@@ -93,3 +93,78 @@ func containsMatch(_ text: String, _ pattern: String, caseInsensitive: Bool = fa
     return text.range(of: pattern, options: options) != nil
 }
 
+
+// MARK: - Code fences
+
+/// A fenced code block in the read's markdown: the 0-based lines of its opening and closing
+/// fences, and how many backticks open it.
+struct CodeFence: Equatable {
+    let open: Int
+    /// Nil when no line closes it: the block then runs to the last line.
+    let close: Int?
+    let ticks: Int
+}
+
+/// The code blocks of the read's lines, found the one way every reader of those lines must find
+/// them: a line that starts at column 0 with three or more backticks and holds no other backtick
+/// opens a block, and the next line of nothing but backticks, at least as many, closes it. Page
+/// text can neither open nor close one: the serializer puts a backslash in front of any other
+/// line that starts with three backticks (``escapingCodeFences``).
+///
+/// Only on a read that asks for code blocks (``DomSerializeOptions/codeBlocks``): on any other
+/// read no line is escaped, and no reader looks for a block, so its lines read as they did before
+/// blocks.
+func codeFences(_ lines: [String]) -> [CodeFence] {
+    var fences: [CodeFence] = []
+    var open: (line: Int, ticks: Int)?
+    for (index, line) in lines.enumerated() where line.hasPrefix("```") {
+        let ticks = line.prefix { $0 == "`" }.count
+        let rest = line.dropFirst(ticks)
+        if let current = open {
+            if ticks >= current.ticks, rest.allSatisfy({ $0 == " " || $0 == "\t" }) {
+                fences.append(CodeFence(open: current.line, close: index, ticks: current.ticks))
+                open = nil
+            }
+        } else if !rest.contains("`") {
+            open = (index, ticks)
+        }
+    }
+    if let current = open { fences.append(CodeFence(open: current.line, close: nil, ticks: current.ticks)) }
+    return fences
+}
+
+/// For each line, whether it is code: inside a fenced block, its two fence lines included. A
+/// `# comment` there is not a heading, a `|` line not a table row, and its spacing is the code's.
+func fencedLineMask(_ lines: [String]) -> [Bool] {
+    var mask = [Bool](repeating: false, count: lines.count)
+    for fence in codeFences(lines) {
+        for index in fence.open...(fence.close ?? lines.count - 1) { mask[index] = true }
+    }
+    return mask
+}
+
+/// Page text that starts like a code fence -- three backticks after nothing but blanks -- with a
+/// backslash in front of the backticks, so no line outside a code block can open or close one
+/// (``codeFences``): a paragraph reading "```not a fence" would otherwise hide every heading and
+/// table after it from the outline. The blanks count because the read's whitespace pass may take
+/// a tab or a no-break space away and leave the backticks at the start of the line. Applied on a
+/// read that asks for code blocks only: any other read prints page text as it did before blocks.
+func escapingCodeFences(_ text: String) -> String {
+    guard text.contains("```") else { return text }
+    return text.components(separatedBy: "\n").map { line in
+        guard let start = line.firstIndex(where: { !$0.unicodeScalars.allSatisfy(CharacterSet.whitespaces.contains) }),
+              line[start...].hasPrefix("```") else { return line }
+        return String(line[..<start]) + "\\" + String(line[start...])
+    }.joined(separator: "\n")
+}
+
+/// Whether a read holds a code block, or page text escaped so it opens none
+/// (``escapingCodeFences``): such a read says how those lines read. Three backticks in the middle
+/// of a sentence are neither.
+func readHoldsCodeFenceLines(_ markdown: String) -> Bool {
+    guard markdown.contains("```") else { return false }
+    let lines = markdown.components(separatedBy: "\n")
+    return !codeFences(lines).isEmpty || lines.contains { line in
+        line.drop { $0.unicodeScalars.allSatisfy(CharacterSet.whitespaces.contains) }.hasPrefix("\\```")
+    }
+}

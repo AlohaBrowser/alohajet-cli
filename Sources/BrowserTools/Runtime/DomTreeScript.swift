@@ -14,13 +14,21 @@ import Foundation
 /// interactive nodes lacking their own comprehensive text are highlighted.
 /// `highlight` is accepted for call-site symmetry; the overlay it controls is
 /// torn down separately by the caller.
-nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractive: Bool) -> String {
+///
+/// `codeBlocks` reads each `<pre>` the page shows as one code block: its node carries
+/// `content.preformatted`, its text as the page shows it with the controls in it, and
+/// nothing under it but those controls is returned. Only a serializer that prints
+/// `preformatted` (``preformattedBlock``) may ask for it: one that does not gets a
+/// `<pre>` with no text at all. Off, the walk reads a `<pre>` node by node, as every
+/// walk did before code blocks; nothing of them runs.
+nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractive: Bool, codeBlocks: Bool = false) -> String {
     let collectAllInteractive = focusInteractive
     let debug = false
     _ = highlight
     return #"""
 (() => {
     const DEBUG = \#(debug);
+    const CODE_BLOCKS = \#(codeBlocks);
     \#(ClickEffectProbe.ambientWatchJS)
     \#(sensitiveFieldPredicateJS)
     const collectDomTree = (collectAllInteractive = true, debug = false) => {
@@ -31,6 +39,7 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
   const comprehensiveTextCache = new WeakMap();
   const descendantTextCache = new WeakMap();
   const interactiveCache = new WeakMap();
+  const codeBlockCache = new WeakMap();
   const caches = {
     boundingRects: new WeakMap(),
     computedStyles: new WeakMap(),
@@ -675,6 +684,289 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
     return false;
   }
 
+  // A CODE BLOCK IS READ ONCE, AS ITSELF. A `<pre>` walked node by node came out one token per
+  // line: every newline, indent and one-character token ("(", ":", "=") between the highlighter's
+  // spans was dropped, a `# comment` read as a heading, a longer comment became a clickable label,
+  // and each link in an RFC's contents split its line in three (py-typing: "(" 461 -> 83 on the
+  // page). So the outermost visible `<pre>` is read here, as the page shows it, into segments: its
+  // text exactly as written (nothing trimmed, nothing collapsed), and a `{id, t}` for every
+  // control inside it, which the read prints in place in its line with its id. The serializer
+  // prints the whole as one fenced block (`preformattedBlock` in DomSerializer.swift).
+  //
+  // ONLY WHEN THE CALLER ASKS (`CODE_BLOCKS`). A serializer that does not print `preformatted`
+  // would lose every `<pre>`'s text, so with it off no `<pre>` prints as a code block
+  // (`printsAsCodeBlock`), no element holds one (`holdsVisiblePre`), and every step below that
+  // reads, keeps or drops a node for a block is passed by: the walk is the one before blocks.
+  //
+  // What is read mirrors what is shown, as `innerText` has it: a subtree marked `aria-hidden` or
+  // `hidden`, or `display: none`, is skipped (a line-number gutter is usually the first), and so
+  // is an icon's `<svg>`; a text counts when its parent is rendered and not `visibility: hidden`
+  // (a newline has no box of its own to measure); `<br>` and an element laid out as a block, a
+  // flex or grid box, a list item or a table row start a new line (Docusaurus and Hugo give each
+  // code line its own box); a shadow root is read where it shows, through its slots. Not an item
+  // of a row (`placeInRow`), which the page lays out beside the one before it. An image shown
+  // reads as its alt text, which innerText leaves out but every other line of the read keeps.
+  //
+  // A CONTROL is an interactive element inside the block: a link, a button, a field, an element
+  // with a widget role, or any other one whose text stays on one line. An interactive or
+  // scrollable element whose text runs over several lines -- `<code tabindex=0>` scrolling the
+  // whole listing, a clickable region of lines -- is a box the code sits in, not a control: it is
+  // read through like any other element, and keeps its id on a line above the fence.
+  const PRE_LINE_DISPLAYS = new Set(["block", "flex", "grid", "list-item", "table", "flow-root", "table-row",
+    "table-row-group", "table-header-group", "table-footer-group", "table-caption"]);
+  // The boxes that lay out nothing for a text of blanks alone right in them, whatever its
+  // `white-space`: a flex or grid box, and a table and its parts but the cell and the caption.
+  const NO_BLANK_TEXT_DISPLAYS = new Set(["flex", "inline-flex", "grid", "inline-grid", "table", "inline-table",
+    "table-row-group", "table-header-group", "table-footer-group", "table-row", "table-column-group", "table-column"]);
+  const PRE_CONTROL_TAGS = new Set(["a", "button", "input", "select", "textarea", "summary", "label", "option"]);
+  const PRE_FIELD_TAGS = new Set(["input", "select", "textarea"]);
+
+  // Where an item of a box that lays its items out side by side -- a flex row, a grid of more
+  // than one column -- sits: "first" in the box, which starts or ends no line of its own;
+  // "beside" the item before it, on the same row; "below" it, on a row a wrap or the grid's next
+  // row starts. Null for an element of any other box. A flex or grid item is laid out as a block
+  // whatever its display, so without this Chroma's line, `<span class="line" style="display:
+  // flex"><span class="ln">1</span><span class="cl">package main</span>`, read as two lines (as
+  // innerText reads it): every number on a line of its own, above its code.
+  function placeInRow(el, style) {
+    if (style.position === "absolute" || style.position === "fixed") return null;
+    const parent = el.assignedSlot ? el.assignedSlot.parentElement : el.parentElement || (el.parentNode && el.parentNode.host);
+    const box = parent ? getComputedStyleCached(parent) : null;
+    if (!box) return null;
+    const flexRow = (box.display === "flex" || box.display === "inline-flex") && !String(box.flexDirection).startsWith("column");
+    const gridRow = (box.display === "grid" || box.display === "inline-grid")
+      && String(box.gridTemplateColumns || "").replace(/\[[^\]]*\]/g, " ").trim().split(/\s+/).length > 1;
+    if (!flexRow && !gridRow) return null;
+    let before = el.previousElementSibling;
+    for (; before; before = before.previousElementSibling) {
+      const shown = getComputedStyleCached(before);
+      if (shown && shown.display !== "none" && shown.position !== "absolute" && shown.position !== "fixed") break;
+    }
+    if (!before) return "first";
+    // The read goes on after the last line of an item over several lines, which the page has
+    // below the row's top: an item beside it (a copy button by a listing) is a line of its own.
+    if (/\n[^]/.test(before.textContent || "")) return null;
+    const rect = getBoundingRect(el);
+    const prior = getBoundingRect(before);
+    if (!rect || !prior) return null;
+    return prior.height === 0 || rect.top < prior.bottom - 0.5 ? "beside" : "below";
+  }
+
+  // Whether the read keeps an element on its own, with its id: the serializer's
+  // `nodeIsKeptInteractive` -- highlighted and on top (its own click handler or tab stop), or
+  // actionable under a cover (a cookie bar, a dialog), or a scroll box.
+  function keptOnItsOwn(walked) {
+    if (walked.isHighlighted && walked.isTopElement) return true;
+    return !!walked.isVisible && !!((walked.__occluderEl && walked.isInteractive) || walked.scroll);
+  }
+
+  // Inside a control (`nested`) only a control by its tag or role is one, or an element the read
+  // keeps on its own (`keptOnItsOwn`), which prints its words in its own brackets after the
+  // control's. Any other element there takes the control's pointer cursor, which the walk counts
+  // as interactive -- the `<code>` of `<a><code>helper_fn</code>()</a>` is the link's words. So
+  // is a `<code>` the read keeps (a tab stop, a test id): it never prints a line of its own
+  // (`emitInViewportElement`), so read apart its words only moved past the link's bracket.
+  function isPreControl(element, walked, nested) {
+    if (!walked) return false;
+    const tag = element.tagName.toLowerCase();
+    if (tag === "iframe" || (nested && tag === "code")) return false;
+    if (walked.isInteractive) {
+      if (PRE_CONTROL_TAGS.has(tag)) return true;
+      const role = (element.getAttribute("role") || "").trim().toLowerCase();
+      if (role && INTERACTIVE_ROLES.has(role)) return true;
+    }
+    if (nested) return keptOnItsOwn(walked);
+    return !!walked.isInteractive && !(element.textContent || "").includes("\n");
+  }
+
+  function preformattedSegmentsOf(pre) {
+    // `out.atLineStart`: whether what was read so far ends a line, so a block box adds a break
+    // only where there is none. `out.segments` is null inside a control: its words are its text.
+    const put = (out, text) => {
+      if (!text) return;
+      out.text += text;
+      out.atLineStart = text.endsWith("\n");
+    };
+    const breakLine = (out) => {
+      if (!out.atLineStart) put(out, "\n");
+    };
+    // The gap between two items of a row: a space, unless a blank already ends what was read.
+    const endsBlank = (out) => {
+      const last = out.text || (out.segments.length ? out.segments[out.segments.length - 1] : "");
+      const text = typeof last === "string" ? last : last.t;
+      return !text || /\s$/.test(text);
+    };
+    const space = (out) => {
+      if (!endsBlank(out)) put(out, " ");
+    };
+    // Whether a table cell comes after another of its row, one the read shows: innerText puts a
+    // tab between the two.
+    const followsCell = (el) => {
+      for (let before = el.previousElementSibling; before; before = before.previousElementSibling) {
+        if (before.getAttribute("aria-hidden") === "true" || before.hasAttribute("hidden")) continue;
+        const shown = getComputedStyleCached(before);
+        if (shown && shown.display !== "none") return shown.display === "table-cell";
+      }
+      return false;
+    };
+    // What an element shows, in order: a shadow root's nodes when it has one (the light children
+    // show only through its slots), and a slot's assigned nodes, or its fallback when it has none.
+    // A slot's nodes are read only when they are the block's own: a `<pre>` inside a shadow root
+    // whose code comes from the host's light children is left to the walker, which prints them.
+    // Own as the page composes it, through shadow roots: a slot two shadow roots down shows the
+    // light child of a host that sits in the block, which `pre.contains` does not see.
+    const insidePre = (node) => {
+      for (let at = node; at; at = at.parentNode || at.host) if (at === pre) return true;
+      return false;
+    };
+    const shownChildren = (el, tag) => {
+      if (el.shadowRoot) return el.shadowRoot.childNodes;
+      if (tag === "slot" && typeof el.assignedNodes === "function") {
+        const assigned = el.assignedNodes({ flatten: true });
+        if (assigned.length) return assigned.filter(insidePre);
+      }
+      return el.childNodes;
+    };
+    function read(node, out) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        // Its parent's box decides, or the shadow host's for a text at the top of a shadow root.
+        // Opacity does not: innerText keeps a faded text, and it is not inherited, so asking the
+        // parent alone dropped a faded span's words but kept those of a `<b>` inside it.
+        const parent = node.parentElement || (node.parentNode && node.parentNode.host) || null;
+        const style = parent ? getComputedStyleCached(parent) : null;
+        if (!style || style.visibility === "hidden" || style.visibility === "collapse") return;
+        // Blanks alone right in a flex or grid box, or in a table, a row or a row group, are none
+        // of its items: the page lays out nothing for them, `white-space: pre` or not (a line
+        // break between a line's number and its code split the line in two, and in a table put
+        // every cell on a line of its own).
+        const text = node.textContent || "";
+        if (NO_BLANK_TEXT_DISPLAYS.has(style.display) && /^[ \t\n\r\f]*$/.test(text)) return;
+        put(out, text);
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const el = node;
+      const tag = el.tagName ? el.tagName.toLowerCase() : "";
+      if (NEVER_ACCEPTED_TAGS.has(tag) || tag === "svg" || el.getAttribute("aria-hidden") === "true" || el.hasAttribute("hidden")) return;
+      const style = getComputedStyleCached(el);
+      if (!style || style.display === "none") return;
+      if (tag === "br") {
+        put(out, "\n");
+        return;
+      }
+      // The cells of a row share its line, a tab between two (`tc_1\ttc_2`, not `tc_1tc_2`),
+      // unless a blank already ends what was read.
+      if (out.segments && style.display === "table-cell" && followsCell(el) && !endsBlank(out)) put(out, "\t");
+      // Inside a control only its words count: its line breaks are its own newlines and `<br>`s.
+      // A box laid out as a line of its own -- a block, and so also one taken out of the flow by
+      // `position: absolute` or a float, which the browser lays out as a block -- starts and ends a
+      // line, a control as much as any other element: a link per code line, a copy button placed
+      // in the block's corner.
+      // An item of a row breaks no line: one beside the item before it takes a space, one on a
+      // row below starts a line, and the row's own box ends it.
+      const lineBox = !!out.segments && PRE_LINE_DISPLAYS.has(style.display);
+      const row = lineBox ? placeInRow(el, style) : null;
+      const open = (out) => {
+        if (row === "beside") space(out);
+        else if (lineBox && row !== "first") breakLine(out);
+      };
+      const close = (out) => {
+        if (lineBox && !row) breakLine(out);
+      };
+      // A control inside a control (a button in a link) is none of its words: it follows it, as
+      // itself (`out.nested`), so its words print once, in its own brackets.
+      if (out.segments || out.nested) {
+        const id = el.getAttribute("aloha-id");
+        const walked = id ? nodeMap[id] : null;
+        if (isPreControl(el, walked, !!out.nested)) {
+          // A field's text is its value, which the read prints its own way, or not at all.
+          const control = { id, t: "" };
+          const inner = { text: "", atLineStart: false, segments: null, nested: out.nested || [] };
+          if (out.nested) out.nested.push(control);
+          if (!PRE_FIELD_TAGS.has(tag)) for (const child of shownChildren(el, tag)) read(child, inner);
+          control.t = inner.text;
+          if (out.nested) return;
+          open(out);
+          if (out.text) out.segments.push(out.text);
+          out.text = "";
+          out.segments.push(control);
+          for (const nested of inner.nested) {
+            if (!endsBlank(out)) out.segments.push(" ");
+            out.segments.push(nested);
+          }
+          const last = out.segments[out.segments.length - 1];
+          out.atLineStart = typeof last !== "string" && last.t.endsWith("\n");
+          close(out);
+          return;
+        }
+      }
+      open(out);
+      // An image says its alt text in its place, as it does in a line of the page.
+      if (tag === "img") {
+        const alt = (el.getAttribute("alt") || "").trim();
+        if (alt && style.visibility !== "hidden" && style.visibility !== "collapse") put(out, alt);
+      }
+      for (const child of shownChildren(el, tag)) read(child, out);
+      close(out);
+    }
+    const out = { text: "", atLineStart: true, segments: [] };
+    for (const child of pre.childNodes) read(child, out);
+    if (out.text) out.segments.push(out.text);
+    return out.segments;
+  }
+
+  // Whether a `<pre>` prints as a code block: the one test for it, so that the block the walk
+  // reads (`preformatted`), the labels that leave its code out and the wrappers that are no label
+  // for it are the same blocks. Visible, the outermost, and in no subtree the walk leaves out
+  // (`aria-hidden`). An open dialog does not hide one: the read drops only the bare text nodes
+  // of the page behind it, and its labels and lines still print, so a cookie bar or a chat
+  // window marked as a dialog made every block on the page read as words, a comment as a heading.
+  function printsAsCodeBlock(pre) {
+    if (!CODE_BLOCKS) return false;
+    if (codeBlockCache.has(pre)) return codeBlockCache.get(pre);
+    let prints = isElementVisible(pre) && !(pre.parentElement && pre.parentElement.closest("pre"));
+    for (let at = pre.parentNode; prints && at; at = at.parentNode || at.host)
+      if (at.nodeType === Node.ELEMENT_NODE && at.getAttribute("aria-hidden") === "true") prints = false;
+    codeBlockCache.set(pre, prints);
+    return prints;
+  }
+
+  // Every element a code block in an open shadow root sits under, through the shadow roots on
+  // the way, which a search of the element's own tree does not see: found once, when a read
+  // first asks.
+  let shadowBlockHolders = null;
+  function holdsShadowBlock(element) {
+    if (!shadowBlockHolders) {
+      shadowBlockHolders = new Set();
+      const visit = (root) => {
+        for (const el of root.querySelectorAll("*")) {
+          if (!el.shadowRoot) continue;
+          for (const pre of el.shadowRoot.querySelectorAll("pre")) {
+            if (!printsAsCodeBlock(pre)) continue;
+            for (let at = pre.parentNode || pre.host; at && !shadowBlockHolders.has(at); at = at.parentNode || at.host)
+              shadowBlockHolders.add(at);
+          }
+          visit(el.shadowRoot);
+        }
+      };
+      try { visit(document); } catch {}
+    }
+    return shadowBlockHolders.has(element);
+  }
+
+  // Whether `element` holds a `<pre>` the read prints as a code block, in its own tree or in a
+  // shadow root under it (`<x-copy role="button">` around a shadow `<pre>`): such an element is
+  // a wrapper around the block, never a label for it.
+  function holdsVisiblePre(element) {
+    if (!CODE_BLOCKS) return false;
+    try {
+      const blocks = element.getElementsByTagName("pre");
+      for (let i = 0; i < blocks.length; i++) if (printsAsCodeBlock(blocks[i])) return true;
+      return holdsShadowBlock(element);
+    } catch {}
+    return false;
+  }
+
   function getFirstDescendantText(element) {
     if (!element || element.nodeType !== Node.ELEMENT_NODE) return "";
     const skipTags = new Set(["script", "style", "template", "noscript", "code"]);
@@ -701,6 +993,11 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
       const el = node;
       const tag = el.tagName ? el.tagName.toLowerCase() : "";
       if (skipTags.has(tag)) return;
+      // A code block inside prints as itself (`preformattedSegmentsOf`): a wrapper's label, a
+      // list item's or a cell's text, never carries it again. Only one that prints: the text of
+      // a `<pre>` that prints no block (no width or no height, under `aria-hidden`) is read
+      // where it was.
+      if (tag === "pre" && el !== element && printsAsCodeBlock(el)) return;
       if (tag === "img") {
         const alt = el.getAttribute("alt");
         if (alt && alt.trim()) {
@@ -929,6 +1226,8 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
             const childEl = node;
             const childTag = childEl.tagName ? childEl.tagName.toLowerCase() : "";
             if (childTag === "style" || childTag === "script" || childTag === "code") continue;
+            // A code block at the top of the shadow root prints as itself, not in its host's text.
+            if (childTag === "pre" && printsAsCodeBlock(childEl)) continue;
             shadowParts.push(getComprehensiveText(childEl));
           } else if (node.nodeType === Node.TEXT_NODE) {
             const text = (node.textContent || "").trim();
@@ -952,6 +1251,7 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
           const el = node;
           const tag = el.tagName ? el.tagName.toLowerCase() : "";
           if (tag === "script" || tag === "style" || tag === "template" || tag === "noscript") return;
+          if (tag === "pre" && el !== element && printsAsCodeBlock(el)) return;
           if (tag === "img") {
             const alt = el.getAttribute("alt");
             if (alt && alt.trim()) fallbackParts.push(alt.trim());
@@ -1756,7 +2056,14 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
             .trim();
           const fullText = (parent.textContent || "").trim().replace(/\s+/g, " ");
           const hasFewChildren = parent.children.length <= 1;
-          if (directText === text || (fullText === text && hasFewChildren)) return null;
+          // A parent holding a code block is no label: it is never promoted, so its line is built
+          // from the nodes kept under it, and a text dropped here as its label's was lost --
+          // "<li><strong>Install</strong>: run this<pre>…" read "- Install". A control's label,
+          // a cell, whose row prints its text, and a `<label>` of a field, whose words name it in
+          // the field's line, still carry it.
+          const ownLine = () => CODE_BLOCKS && parentTag !== "td" && parentTag !== "th"
+            && !(parentTag === "label" && parent.control) && !isInteractive(parent) && holdsVisiblePre(parent);
+          if ((directText === text || (fullText === text && hasFewChildren)) && !ownLine()) return null;
         }
 
         let ancestor = parent;
@@ -1974,11 +2281,18 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
           descriptor.textOfFirstDescendant = getFirstDescendantText(element);
         } catch {}
       attachComprehensiveText(descriptor, element);
+      // A wrapper with no words but a code block's has no text of its own: the block prints them.
+      if (CODE_BLOCKS && !descriptor.comprehensiveText && descriptor.textContent && holdsVisiblePre(element)) descriptor.textContent = "";
       descriptor.textContent = descriptor.comprehensiveText || descriptor.textContent;
 
+      // Never a line of code (a highlighter's span holding a long comment), nor an element
+      // holding a code block (a list item whose label would swallow the code): both print as
+      // part of the block.
       if (!descriptor.isInteractive && (descriptor.comprehensiveText || "").length > 15) {
         const t = element.tagName.toLowerCase();
-        if (["span", "li", "h1", "h2", "h3", "h4", "h5", "h6", "button"].includes(t)) descriptor.isInteractive = true;
+        if (["span", "li", "h1", "h2", "h3", "h4", "h5", "h6", "button"].includes(t)
+          && !(CODE_BLOCKS && (element.closest("pre") || holdsVisiblePre(element))))
+          descriptor.isInteractive = true;
       }
       if (!descriptor.bounds) {
         const rect = getBoundingRect(element);
@@ -2072,6 +2386,20 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
       const el = element;
       if (!((rect && rect.width > 0 && rect.height > 0) || el.offsetWidth > 0 || el.offsetHeight > 0)) return null;
     }
+
+    // The outermost visible `<pre>` reads its text whole, once its controls have their ids. Its
+    // name goes with it, which the read prints when it keeps the block (a scroll box): only a
+    // likely control has its attributes copied above.
+    if (CODE_BLOCKS && tag === "pre")
+      try {
+        if (printsAsCodeBlock(element)) {
+          descriptor.preformatted = preformattedSegmentsOf(element);
+          for (const name of ["aria-label", "aria-placeholder", "title"]) {
+            const value = element.getAttribute(name);
+            if (value && descriptor.attributes[name] === undefined) descriptor.attributes[name] = value;
+          }
+        }
+      } catch {}
 
     const id = alohaIdFor(descriptor, element);
     nodeMap[id] = descriptor;
@@ -2245,6 +2573,26 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
       else if (controls >= 2 && (nodeData.comprehensiveText || '').length > CONTAINER_TEXT_MIN) transparent.add(id);
     }
 
+    // UNDER A CODE BLOCK (`preformatted`) only what prints in its lines or above it stays: a
+    // control, a scroll box. Its text nodes and the highlighter's spans are the block's text
+    // already. The block itself is never folded into a control's label: that label leaves the
+    // code out (getFirstDescendantText), so the block is where the code is read. An `<iframe>` in
+    // it is a document of its own, which the block's text does not hold: it stays, and prints
+    // after the block as any frame does.
+    const insideCodeBlock = new Set();
+    if (CODE_BLOCKS) for (const id in map) {
+      const nodeData = map[id];
+      if (!nodeData || !nodeData.preformatted) continue;
+      const stack = (nodeData.children || []).slice();
+      while (stack.length) {
+        const childId = stack.pop();
+        const child = map[childId];
+        if (insideCodeBlock.has(childId) || (child && child.tagName === 'iframe')) continue;
+        insideCodeBlock.add(childId);
+        if (child && Array.isArray(child.children)) for (const grandchild of child.children) stack.push(grandchild);
+      }
+    }
+
     const excludedNodes = new Set();
     for (const id in map) {
       const nodeData = map[id];
@@ -2265,6 +2613,12 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
         if (nodeData.isTopElement) debugStats.topElementNodes++;
         if ((nodeData.comprehensiveText || '').trim().length > 0) debugStats.nodesWithText++;
       }
+
+      if (CODE_BLOCKS && insideCodeBlock.has(id) && !nodeData.isInteractive && !nodeData.scroll) {
+        excludedNodes.add(id);
+        continue;
+      }
+      if (CODE_BLOCKS && nodeData.preformatted) continue;
 
       if (SEMANTIC_STRUCTURE_TAGS.has(tag)) {
         if (DEBUG) {
@@ -2399,7 +2753,9 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
           textOfFirstDescendant: nodeData.textOfFirstDescendant || '',
           inputData: nodeData.inputData || null,
           optionData: nodeData.optionData || null,
-          comprehensiveText: comprehensiveText || ''
+          comprehensiveText: comprehensiveText || '',
+          // Only a walk that reads code blocks says `preformatted` at all.
+          ...(CODE_BLOCKS ? { preformatted: nodeData.preformatted || null } : {})
         }
       });
     }

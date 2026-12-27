@@ -31,7 +31,7 @@ struct PageSnapshot {
         self.approxTokens = text.count / 4
         self.fingerprint = fingerprint
         self.serializeOptions = serializeOptions
-        self.structure = PageStructure(lines: lines)
+        self.structure = PageStructure(lines: lines, codeBlocks: serializeOptions.codeBlocks)
     }
 }
 

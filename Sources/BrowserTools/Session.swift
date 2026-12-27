@@ -31,12 +31,16 @@ import Glibc
 ///   round-trip plus image tokens on every read. It is a cost choice, not a capability
 ///   gap: an explicit `include_screenshot: true` comes back on `RawToolResult.images`
 ///   for any front end that can carry pixels.
+/// - `codeBlocks: true` — a `<pre>` reads as one fenced code block, as the page shows it.
+///   This package's serializer prints the block; a library consumer with a pass of its own
+///   over the nodes leaves it off unless that pass carries the block's text.
 public extension AgentWebExtractionOptions {
     nonisolated static let enriched = AgentWebExtractionOptions(
         cleanDom: true,
         extractSiteJson: false,
         defaultIncludeScreenshot: false,
-        batchHints: true)
+        batchHints: true,
+        codeBlocks: true)
 
     /// ``enriched``, with `pageOutline` taken from `ALOHAJET_PAGE_OUTLINE`
     /// (``pageOutlineEnabledInEnvironment()``): what this package's MCP server runs with. Not its

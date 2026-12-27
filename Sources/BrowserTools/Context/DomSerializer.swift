@@ -102,14 +102,30 @@ public struct DomOptionData: Sendable {
     }
 }
 
+/// One piece of a code block as the walker read it (`preformattedSegmentsOf` in
+/// DomTreeScript.swift): the block's text exactly as the page holds it, or a control inside it --
+/// its id, and its own text as shown, for when it does not print as a control.
+public enum PreformattedSegment: Sendable, Equatable {
+    case text(String)
+    case control(id: String, text: String)
+}
+
 public struct DomContent: Sendable {
     public var comprehensiveText: String?
     public var inputData: DomInputData?
     public var optionData: DomOptionData?
-    public init(comprehensiveText: String? = nil, inputData: DomInputData? = nil, optionData: DomOptionData? = nil) {
+    /// The text of the outermost visible `<pre>`, in order, when the node is one: it prints as one
+    /// fenced code block (``preformattedBlock``). Nil for every other node.
+    ///
+    /// A typed field rather than an `aloha-*` attribute: segments are a list, and an attribute
+    /// holding JSON would have to be parsed again wherever a node's attributes are read.
+    public var preformatted: [PreformattedSegment]?
+    public init(comprehensiveText: String? = nil, inputData: DomInputData? = nil, optionData: DomOptionData? = nil,
+                preformatted: [PreformattedSegment]? = nil) {
         self.comprehensiveText = comprehensiveText
         self.inputData = inputData
         self.optionData = optionData
+        self.preformatted = preformatted
     }
 }
 
@@ -338,10 +354,24 @@ public func cleanDomTree(_ nodes: [DomNode]) -> [DomNode] {
         stack.append(contentsOf: node.children)
     }
 
+    // A kept node's children. A zero-box container dropped on its own above a code block hands
+    // its kept children to its parent, in its place: left with no parent, they were roots, read
+    // after everything before the page's top container closed -- `<li>Install it <span
+    // style="display: contents"><pre>…` printed the block above `[main]`, and the item, finding
+    // no block under it, its words twice. Any other dropped container leaves its children roots,
+    // as before.
+    func keptChildren(_ node: DomNode) -> [String] {
+        node.children.flatMap { id -> [String] in
+            if keep.contains(id) { return [id] }
+            guard let child = byId[id], !dropsSubtree(child), holdsCodeBlock(child, byId) else { return [] }
+            return keptChildren(child)
+        }
+    }
+
     var result: [DomNode] = []
     for node in nodes where keep.contains(node.id) {
         var cleaned = node
-        cleaned.children = node.children.filter { keep.contains($0) }
+        cleaned.children = keptChildren(node)
         cleaned.element.attributes = node.element.attributes.filter { name, value in
             !cleanDomDropsAttribute(name) && !cleanDomIsDataUri(value)
         }
@@ -508,10 +538,14 @@ private func siteJsonProductLine(_ product: SiteJsonProduct) -> String {
 ///
 /// Malformed JSON in any single source is skipped, not fatal — pages routinely ship one broken
 /// block among several good ones.
+///
+/// `codeBlocks` is the read's (``DomSerializeOptions/codeBlocks``): on a read that prints code
+/// blocks a line of the block that starts like a fence is escaped, as any page text is.
 public func siteJsonStructuredBlock(
     jsonLdScripts: [String],
     nextData: String? = nil,
-    shopifyProductsJson: String? = nil
+    shopifyProductsJson: String? = nil,
+    codeBlocks: Bool = false
 ) -> String? {
     func decode(_ raw: String?) -> Any? {
         guard let raw, let data = raw.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
@@ -536,7 +570,9 @@ public func siteJsonStructuredBlock(
     }
     guard !unique.isEmpty else { return nil }
 
-    return (["[site data]"] + unique.map(siteJsonProductLine)).joined(separator: "\n")
+    // Page text like any other: a name holding a line that starts like a fence opens none.
+    let block = (["[site data]"] + unique.map(siteJsonProductLine)).joined(separator: "\n")
+    return codeBlocks ? escapingCodeFences(block) : block
 }
 
 let inlineTextTags: Set<String> = ["legend", "h1", "h2", "h3", "h4", "h5", "h6", "figcaption", "caption", "dt", "p"]
@@ -1019,6 +1055,14 @@ private func interactiveLabel(_ node: DomNode) -> String {
     return text.isEmpty ? "" : truncateText(text, interactiveLabelCap)
 }
 
+/// A control's label, or what it holds when its one text is a code block inside it: a link or a
+/// button around an example has no words of its own, and its label leaves the code out (the block
+/// prints right below it), so `[code block below]` rather than an empty `[]`.
+private func controlLabel(_ node: DomNode, _ nodesById: [String: DomNode]) -> String {
+    let label = interactiveLabel(node)
+    return label.isEmpty && holdsCodeBlock(node, nodesById) ? "code block below" : label
+}
+
 /// How much of a field's contents to show. A date, a title or a search term fits; a 5,000-char
 /// post body would otherwise double the observation on its own. Past the cap the text is cut and
 /// the real length named, so the model can tell "my long body is in there" without paying for it.
@@ -1108,18 +1152,23 @@ func emitInViewportElement(_ node: DomNode, _ depth: Int, _ nodesById: [String: 
     // the wrapper's duplicate line. An EXACT text match is required, so a wrapper with its
     // own text ("Submitted by <a>user</a>") and genuinely-actionable tags (a/button/…) are
     // untouched. This is the shared choke point of both render paths.
+    //
+    // Nor is one holding a code block: its label leaves the code out (it prints as a block), so
+    // its descendants never carry it whole. A clickable card of a heading, an example and two
+    // controls keeps its line and its id.
     if dedupWrapperTags.contains(tag), !isToggleProxy(node) {
         let dupText = normalizeWhitespace(node.content.comprehensiveText ?? node.element.textContent ?? "")
         if !dupText.isEmpty,
            textDuplicatesDescendants(dupText, node, nodesById),
-           hasInteractiveDescendant(node, nodesById) {
+           hasInteractiveDescendant(node, nodesById),
+           !holdsCodeBlock(node, nodesById) {
             return ""
         }
     }
     var c: String
     switch tag {
     case "a":
-        let label = interactiveLabel(node)
+        let label = controlLabel(node, nodesById)
         if options.includeUrls, let href = node.element.attributes["href"], !href.isEmpty {
             c = "[\(label)](\(href))"
         } else {
@@ -1150,7 +1199,7 @@ func emitInViewportElement(_ node: DomNode, _ depth: Int, _ nodesById: [String: 
         if let rendered = renderInputValue(node.content.inputData) { textareaParts.append(rendered) }
         c = textareaParts.isEmpty ? "textarea" : "textarea(\(textareaParts.joined(separator: ", ")))"
     default:
-        let label = interactiveLabel(node)
+        let label = controlLabel(node, nodesById)
         c = "[\(label)]"
         // A LABEL STANDING IN FOR A HIDDEN BOX (the walker's `hiddenToggleOf`: a checkbox or radio
         // behind a widget of the page's own) says the box's state; a click on it toggles the box.
@@ -1365,6 +1414,9 @@ private func renderTableRow(_ node: DomNode, _ nodesById: [String: DomNode]) -> 
         cells.append(contentText(cell) + ariaCurrentMarker(cell))
     }
     guard !cells.isEmpty else { return "" }
+    // A row whose cells hold nothing but code -- a highlighter's line-number column beside the
+    // listing -- is no row: its code blocks print below where it stood.
+    if cells.allSatisfy(\.isEmpty), holdsCodeBlock(node, nodesById) { return "" }
     let row = "| " + cells.joined(separator: " | ") + " |"
     guard sawTh else { return row }
     let separator = "| " + Array(repeating: "---", count: cells.count).joined(separator: " | ") + " |"
@@ -1477,6 +1529,284 @@ func preformattedText(_ raw: String) -> String {
     return stripLoneSurrogates(lines.joined(separator: "\n"))
 }
 
+// MARK: - Code blocks
+
+/// A `<pre>` as ONE fenced code block: its lines as the page shows them -- every character, the
+/// indentation and the tabs -- and each control in it printed in its place in the line, exactly
+/// as a control in a sentence prints (``proseLine``), so a link in an RFC's contents keeps its id
+/// and its line: `   [1] {aloha-id="…" a}. Introduction ........ [6] {aloha-id="…" a}`. A
+/// control the read does not keep prints its text. A control's own line breaks are kept, so the
+/// lines after it stay where they were. Every character the block shows is in it: a control
+/// whose text is more than a label holds -- lines of their own, or more than
+/// ``interactiveLabelCap`` characters -- prints that text whole in its brackets, and one whose
+/// label leaves its text out prints the text after the label (``blockControlLabel``).
+///
+/// Each line loses its trailing blanks; blank lines at either end go, and inside at most one in a
+/// row is kept. Nothing is cut: a listing read with its middle missing is a different program,
+/// and the observation cap, page_read and page_grep are what keep a long page in bounds.
+///
+/// The fence is one backtick longer than the longest run of backticks inside (three at least), so
+/// code that itself holds a fence (a markdown example) cannot close it. It carries no language:
+/// the page rarely says one the read could trust.
+///
+/// The block itself, when it is kept (a scroll box, a covered or clickable element), and any box
+/// the code sits in that is kept print one line each above the fence: `[code block] {aloha-id="…"
+/// pre} [scrollable ↔ 0% · left]`, with the element's name when it has one (``codeBlockHeader``).
+/// A control under the block that its text did not place prints there too, as itself. A block
+/// with no text prints nothing but the lines of the controls in it, with no fence: a copy button
+/// over an empty terminal animation is a button, not a code block. Every node under the block is
+/// reported in `consumed`: the walker must not print any of it again.
+///
+/// A kept element inside a control prints after it, as itself; but a kept wrapper that is all a
+/// control shows -- `<a><span tabindex=0>e_only</span></a>`, which the link's line reads
+/// `[e_only]` -- prints no line of its own, as the read drops such a wrapper anywhere
+/// (``serializeFullMarkdown``'s `shownTextKeys`): its words print once.
+func preformattedBlock(
+    _ node: DomNode,
+    _ segments: [PreformattedSegment],
+    _ nodesById: [String: DomNode],
+    _ options: DomSerializeOptions,
+    _ consumed: inout Set<String>
+) -> String {
+    var controls = Set<String>()
+    for case let .control(id, _) in segments { controls.insert(id) }
+    // Lines above the fence, in the order the walk meets them: the kept block and the boxes its
+    // code sits in (`box`), and controls its text did not place.
+    var headers: [(line: String, box: Bool)] = []
+    if nodeIsKeptInteractive(node) { headers.append((codeBlockHeader(node), true)) }
+    // A kept element under a control (a button inside a link) prints right after it.
+    var nested: [String: [DomNode]] = [:]
+    // The control around a control the walker read apart (a span with a tab stop in a link).
+    var enclosing: [String: String] = [:]
+    var seen = Set<String>()
+    func take(_ id: String, under control: String?) {
+        // A frame in the block is a document of its own, which its text does not hold: the
+        // walker prints it after the block, as it prints any frame.
+        guard let child = nodesById[id], child.element.tagName.lowercased() != "iframe", seen.insert(id).inserted else { return }
+        if controls.contains(id) {
+            if let control { enclosing[id] = control }
+            for grandchild in child.children { take(grandchild, under: id) }
+            return
+        }
+        if nodeIsKeptInteractive(child) {
+            if let control {
+                nested[control, default: []].append(child)
+            } else if isPlainControl(child), case let line = emitInViewportElement(child, 0, nodesById, options), !line.isEmpty {
+                headers.append((inlineControl(child, line), false))
+            } else {
+                headers.append((codeBlockHeader(child), true))
+            }
+        }
+        for grandchild in child.children { take(grandchild, under: control) }
+    }
+    for id in node.children { take(id, under: nil) }
+    consumed.formUnion(seen)
+
+    var raw = ""
+    var controlLines: [String] = []
+    var hasCode = false
+    // Where the last control placed in the text ends: one placed right there, with nothing
+    // between, takes a space first (`[Copy] {…} [Fullscreen] {…}`, not `{…}[Fullscreen]`).
+    var placedEnd: Int?
+    // The words a control's line shows, by control, when the block gives it none of its own: all
+    // it shows are the elements inside it.
+    var shownKeys: [String: String] = [:]
+    func textKey(_ node: DomNode) -> String {
+        dedupKey(normalizeWhitespace(node.content.comprehensiveText ?? node.element.textContent ?? ""))
+    }
+    // A kept wrapper whose whole text the line of a control around it shows.
+    func shownAbove(_ node: DomNode) -> Bool {
+        guard node.interactivity.isHighlighted, dedupWrapperTags.contains(node.element.tagName.lowercased()),
+              !isToggleProxy(node), case let key = textKey(node), !key.isEmpty else { return false }
+        var around = enclosing[node.id]
+        while let control = around {
+            if shownKeys[control] == key { return true }
+            around = enclosing[control]
+        }
+        return false
+    }
+    for segment in segments {
+        switch segment {
+        case let .text(text):
+            raw += text
+            if !hasCode, text.contains(where: { !$0.isWhitespace }) { hasCode = true }
+        case let .control(id, text):
+            if !hasCode, text.contains(where: { !$0.isWhitespace }) { hasCode = true }
+            if let inside = nodesById[id], shownAbove(inside) { continue }
+            // The blanks and line breaks around a control's words stay where they are, outside
+            // its brackets: a link whose text starts on a new line starts that line.
+            let first = text.firstIndex(where: { !$0.isWhitespace }) ?? text.endIndex
+            let last = text.lastIndex(where: { !$0.isWhitespace }).map(text.index(after:)) ?? first
+            let body = String(text[first..<last])
+            // A kept element under it (a button inside a link) prints right after it, and after
+            // its text when it prints as text: its id is printed nowhere else.
+            let inner = (nested[id] ?? []).compactMap { inner -> String? in
+                let line = emitInViewportElement(inner, 0, nodesById, options)
+                return line.isEmpty ? nil : " " + inlineControl(inner, line)
+            }.joined()
+            if let control = nodesById[id], nodeIsKeptInteractive(control),
+               case let line = emitInViewportElement(control, 0, nodesById, options), !line.isEmpty {
+                let shown = blockControlLabel(control, body, nodesById).flatMap { relabeled(control, $0, nodesById, options) }
+                let placed = inlineControl(control, shown ?? line) + inner
+                if body.isEmpty, case let key = textKey(control), !key.isEmpty, dedupKey(placed).contains(key) { shownKeys[id] = key }
+                controlLines.append(placed)
+                if first == text.startIndex, placedEnd == raw.utf8.count { raw += " " }
+                raw += String(text[..<first]) + placed
+                placedEnd = raw.utf8.count
+                raw += String(text[last...])
+                continue
+            }
+            raw += String(text[..<last]) + inner
+            if !inner.isEmpty { placedEnd = raw.utf8.count }
+            raw += String(text[last...])
+        }
+    }
+    guard hasCode else { return (headers.filter { !$0.box }.map(\.line) + controlLines).joined(separator: "\n") }
+    let lines = codeBlockLines(raw)
+    guard !lines.isEmpty else { return "" }
+    let fence = String(repeating: "`", count: max(3, longestBacktickRun(lines) + 1))
+    return (headers.map(\.line) + [fence] + lines + [fence]).joined(separator: "\n")
+}
+
+private func inlineControl(_ node: DomNode, _ line: String) -> String {
+    line + occlusionMarker(node) + scrollMarker(node) + (node.sealedMarker ?? "")
+}
+
+/// `[code block] {aloha-id="…" pre}` and the element's markers: the line that keeps the id of a
+/// block, or of a box its code sits in, that the read keeps. An element with a name of its own --
+/// `<pre role="textbox" aria-label="Command">`, `<pre title="Click to copy">` -- says it:
+/// `[code block: Command] {aloha-id="…" pre}`. Its state reads as a control's does: a folded
+/// region `[code block] [aria: COLLAPSED] {aloha-id="…" div}`.
+private func codeBlockHeader(_ node: DomNode) -> String {
+    let name = ["aria-label", "aria-placeholder", "title"].lazy
+        .compactMap { node.element.attributes[$0].map(normalizeWhitespace) }
+        .first { !$0.isEmpty }
+    let label = name.map { "code block: " + truncateText($0, interactiveLabelCap) } ?? "code block"
+    var line = "[\(label)]"
+    if isElementDisabled(node) { line += " [DISABLED]" }
+    line = appendAriaStateMarkers(line, node)
+    return line + inlineControl(node, interactiveTrailer(node, node.element.tagName.lowercased()))
+}
+
+/// The tags and roles of an element that prints as a control in a code block's lines (the
+/// walker's `PRE_CONTROL_TAGS` and widget roles), not as a box the code sits in.
+private let plainControlTags: Set<String> = ["a", "button", "input", "select", "textarea", "summary", "label", "option"]
+
+private func isPlainControl(_ node: DomNode) -> Bool {
+    guard node.positioning.scroll == nil else { return false }
+    if plainControlTags.contains(node.element.tagName.lowercased()) { return true }
+    guard let role = node.element.attributes["role"]?.trimmingCharacters(in: .whitespaces).lowercased() else { return false }
+    return controlRoles.contains(role)
+}
+
+/// What a control in a code block holds in its brackets when its label is not what the block
+/// needs, or nil for its label as it prints anywhere (``emitInViewportElement``):
+/// - Text more than a label holds -- lines of its own, or more than ``interactiveLabelCap``
+///   characters (a link around a whole example) -- is printed whole, every line and character of
+///   it: `[line 1\nline 2] {aloha-id="…" a}`. A label would join the lines and cut the middle.
+/// - A label that leaves the text out -- a name from `aria-label`, or a `title` that holds the
+///   text in other case, which the walker then takes for the text -- is followed by the text, as
+///   the label of a link whose title does not hold its text already reads: an RFC's `[TIMING]`
+///   prints `["Remote Timing Attacks Are Practical" TIMING] {aloha-id="…" a}`, and `<a
+///   aria-label="Section four">4</a>` prints `[Section four 4]`. A label the cap would cut gives
+///   way to the text alone: a block holds no cut.
+/// - A label made of the text's own characters with some left out -- a link's `<code>` part,
+///   which a label skips: `<a><code>helper_fn</code>()</a>` is labelled "()" -- adds nothing the
+///   block does not show, and gives way to the text alone: `[helper_fn()]`, not `[() helper_fn()]`.
+/// A control with no text of its own here (an icon button, a field) keeps its label.
+private func blockControlLabel(_ node: DomNode, _ body: String, _ nodesById: [String: DomNode]) -> String? {
+    guard !body.isEmpty else { return nil }
+    if body.contains(where: \.isNewline) || body.count > interactiveLabelCap { return body }
+    let tag = node.element.tagName.lowercased()
+    guard tag != "input", tag != "select", tag != "textarea" else { return nil }
+    let label = controlLabel(node, nodesById)
+    if label.isEmpty || label.contains("[content truncated") { return body }
+    // Blanks aside: the label joins the words of a link's parts with a space (`<b>open</b>(2)`
+    // reads "open (2)"), and the block's rule is about the characters shown.
+    func characters(_ text: String) -> String { String(text.filter { !$0.isWhitespace }) }
+    let named = characters(label)
+    let shown = characters(body)
+    if named.contains(shown) { return nil }
+    var rest = shown[...]
+    for character in named {
+        guard let at = rest.firstIndex(of: character) else { return label + " " + body }
+        rest = rest[rest.index(after: at)...]
+    }
+    return body
+}
+
+/// A control's line, as it prints anywhere, with `label` in its brackets in place of its own:
+/// every marker and the trailer stay exactly as the control prints them. Nil for a control that
+/// prints no brackets (a field).
+private func relabeled(
+    _ node: DomNode, _ label: String, _ nodesById: [String: DomNode], _ options: DomSerializeOptions
+) -> String? {
+    let standIn = "\u{E000}"
+    var stand = node
+    stand.element.attributes["aria-label"] = nil
+    stand.element.attributes["aria-placeholder"] = nil
+    stand.content.comprehensiveText = standIn
+    stand.element.textContent = standIn
+    let line = emitInViewportElement(stand, 0, nodesById, options)
+    guard let at = line.range(of: "[" + standIn + "]") else { return nil }
+    return line.replacingCharacters(in: at, with: "[" + label + "]")
+}
+
+/// A code block's text as lines: line endings made `\n`, trailing blanks dropped, no blank line at
+/// either end and none doubled.
+func codeBlockLines(_ raw: String) -> [String] {
+    let text = stripLoneSurrogates(raw)
+        .replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+    var lines: [String] = []
+    for line in text.components(separatedBy: "\n") {
+        let kept = line.lastIndex(where: { !$0.isWhitespace }).map { String(line[...$0]) } ?? ""
+        if kept.isEmpty, lines.last?.isEmpty ?? true { continue }
+        lines.append(kept)
+    }
+    while lines.last?.isEmpty == true { lines.removeLast() }
+    return lines
+}
+
+private func longestBacktickRun(_ lines: [String]) -> Int {
+    var longest = 0
+    for line in lines where line.contains("`") {
+        var run = 0
+        for character in line {
+            run = character == "`" ? run + 1 : 0
+            longest = max(longest, run)
+        }
+    }
+    return longest
+}
+
+/// The text a paragraph prints as its line when nothing under it prints anything (``renderFullNode``
+/// falls back to its text): a visible `<p>` (or another tag printed as a plain line of text, a
+/// heading aside) with no kept control, block or visible node below it. Nil for anything else.
+private func openingParagraphText(_ node: DomNode, _ nodesById: [String: DomNode]) -> String? {
+    let tag = node.element.tagName.lowercased()
+    guard node.nodeType != "TEXT_NODE", node.positioning.isVisible, inlineTextTags.contains(tag), headingPrefix(tag) == nil,
+          !nodeIsKeptInteractive(node), node.content.preformatted == nil else { return nil }
+    func printsNothing(_ id: String) -> Bool {
+        guard let child = nodesById[id] else { return true }
+        return !child.positioning.isVisible && !nodeIsKeptInteractive(child) && child.content.preformatted == nil
+            && child.children.allSatisfy(printsNothing)
+    }
+    guard node.children.allSatisfy(printsNothing) else { return nil }
+    let text = contentText(node)
+    return text.isEmpty ? nil : text
+}
+
+/// What ends the line of a list item holding a code block, besides the block: a list or a table
+/// before it prints as itself, row by row and item by item.
+private let blocksBesideCode: Set<String> = ["ul", "ol", "dl", "table"]
+
+/// Whether a node is a code block or holds one among the kept nodes under it.
+func holdsCodeBlock(_ node: DomNode, _ nodesById: [String: DomNode]) -> Bool {
+    if node.content.preformatted != nil { return true }
+    return node.children.contains { nodesById[$0].map { holdsCodeBlock($0, nodesById) } ?? false }
+}
+
 /// A count, a page number, a badge: digits, optionally with a sign or a separator ("1", "12",
 /// "-3", "2/9"). Kept by the short-leaf gate in ``contentLeafLine`` -- except a bare zero, the
 /// vote / notification count chrome every listing carries ("0"); a zero that means something
@@ -1566,12 +1896,27 @@ private let clingingPunctuation: Set<Character> = [".", ",", ";", ":", "!", "?",
 /// walker prints the block's line: those holding a promoted text wrapper that OPENS the block
 /// (see the wrapper branch below), so the wrapper's line prints above the block's, not below.
 /// A heading never moves its line (``renderFullNode`` drops what it receives here).
+///
+/// The line ENDS at the first code block under it, and at the first node `endsLine` names: what
+/// comes after prints after the block, where the page has it, so a term `Usage: <span>call it
+/// <pre>…</pre> and more</span>` reads "Usage: call it", the block, then "and more". A line that
+/// `opensPastBlock` passes a block that comes before anything of it: a heading, a term or a
+/// caption that starts with its code has the words after the code as its line, printed above it
+/// -- a heading still starts its section -- not its whole text, which its nodes print again.
+///
+/// `printed` holds the ids the walker printed already. An element on the way down to a block is
+/// left to the walk (the walk reaches the block through it), after the line around it took its
+/// words before the block: `<li><p>Run this: <pre>…</pre> then go</p></li>` reads "- Run this:"
+/// in the item's line, and the paragraph, rendered next, has nothing left before the block.
 private func proseLine(
     _ node: DomNode,
     _ nodesById: [String: DomNode],
     _ options: DomSerializeOptions,
     _ consumed: inout Set<String>,
-    _ leadingWrappers: inout [String]
+    _ leadingWrappers: inout [String],
+    printed: Set<String> = [],
+    opensPastBlock: Bool = false,
+    endsLine: (DomNode) -> Bool = { _ in false }
 ) -> String? {
     var parts: [String] = []
     var seen = Set<String>()    // recursion guard
@@ -1585,9 +1930,27 @@ private func proseLine(
             if let grandchild = nodesById[id] { markTaken(grandchild) }
         }
     }
+    var path: [String] = []     // the elements this line is inside of, down to the one visited
+    var ended = false           // the line has met its end: nothing after it is part of it
+    var metPrinted = false      // a node under it was printed already
+    // A CODE BLOCK is never part of a line: it prints as its own block where the walker reaches
+    // it, so neither it nor any element on the way down to it is taken, and the line ends there
+    // -- or, when nothing of the line came before it and the line may open past it, goes on.
+    func meetBlock() {
+        for open in path { taken.remove(open) }
+        if !opensPastBlock || !parts.isEmpty || metPrinted { ended = true }
+    }
     func visit(_ id: String, under top: String?) {
-        guard let child = nodesById[id], !seen.contains(id) else { return }
+        guard !ended, let child = nodesById[id], !seen.contains(id) else { return }
         seen.insert(id)
+        if printed.contains(id) {
+            metPrinted = true
+            return
+        }
+        if child.content.preformatted != nil || endsLine(child) {
+            meetBlock()
+            return
+        }
         taken.insert(id)
         if child.nodeType == "TEXT_NODE" {
             let text = normalizeWhitespace(child.element.textContent ?? child.element.childText ?? "")
@@ -1623,6 +1986,12 @@ private func proseLine(
                 wrappers.append((child, top ?? id))
                 return
             }
+            // A control holding a code block is the walker's too, block and all.
+            if holdsCodeBlock(child, nodesById) {
+                taken.remove(id)
+                meetBlock()
+                return
+            }
             let line = emitInViewportElement(child, 0, nodesById, options)
             if !line.isEmpty {
                 parts.append(line + occlusionMarker(child) + scrollMarker(child) + (child.sealedMarker ?? ""))
@@ -1639,10 +2008,15 @@ private func proseLine(
             if !own.isEmpty { parts.append(own) }
             return
         }
+        path.append(id)
         for grandchild in child.children { visit(grandchild, under: top ?? id) }
+        path.removeLast()
     }
     for childId in node.children { visit(childId, under: nil) }
     if parts.isEmpty {
+        // Its words printed in the line of an element around it: nothing is left for its line,
+        // and its own text (the caller's fallback) would print them again.
+        if metPrinted { return "" }
         leadingWrappers.append(contentsOf: wrappersOpening(node, wrappers, nodesById))
         return nil
     }
@@ -1759,7 +2133,8 @@ func renderFullNode(
     _ nodesById: [String: DomNode],
     _ options: DomSerializeOptions = DomSerializeOptions(),
     _ consumed: inout Set<String>,
-    _ leadingWrappers: inout [String]
+    _ leadingWrappers: inout [String],
+    printed: Set<String> = []
 ) -> String {
     if node.nodeType == "TEXT_NODE" {
         if !node.positioning.isInViewport { return "" }
@@ -1778,6 +2153,11 @@ func renderFullNode(
     }
     let tag = node.element.tagName.lowercased()
 
+    // A code block prints whole, as itself, whatever else the `<pre>` is (``preformattedBlock``).
+    if let segments = node.content.preformatted {
+        return node.positioning.isVisible ? preformattedBlock(node, segments, nodesById, options, &consumed) : ""
+    }
+
     // Interactive elements take priority: they always render with their actionable trailer so
     // navigation never degrades, even when they sit inside a heading / list item / cell.
     if nodeIsKeptInteractive(node) && !structureTags.contains(tag) {
@@ -1792,16 +2172,49 @@ func renderFullNode(
         // Install ...</h2>` put `[Hide]` under the previous heading, and `<h2><span title="...">
         // API</span> <a>¶</a></h2>` the span holding the heading's own title word.
         var heldBelow: [String] = []
-        let text = proseLine(node, nodesById, options, &consumed, &heldBelow) ?? contentText(node)
+        let text = proseLine(node, nodesById, options, &consumed, &heldBelow, printed: printed, opensPastBlock: true) ?? contentText(node)
         return text.isEmpty ? "" : "\(prefix) \(text)"
     }
 
     // `depth` here is the list-nesting level supplied by the walker (1 inside the outermost
     // <ul>/<ol>), so the indent is `(level - 1)` clamped to [0, 4].
     if tag == "li" && node.positioning.isVisible {
-        let text = contentText(node)
         let indentLevel = min(max(depth - 1, 0), 4)
-        return String(repeating: " ", count: indentLevel * 2) + "- " + text + ariaCurrentMarker(node)
+        let bullet = String(repeating: " ", count: indentLevel * 2) + "-"
+        // AN ITEM HOLDING A CODE BLOCK is never a label (the walker does not promote it), so what
+        // is under it prints below its line, in order, the code where it stands. Its line is
+        // the words before the first block -- the code, or a list or a table, which print as
+        // themselves below it: "- Unions of unions are flattened, e.g.:", the example's fence,
+        // then the paragraph after it -- not the item's whole text, which every paragraph under
+        // it would print again, nor a table's cells run into one line. Words the walk kept no
+        // node for (the item's own text beside the block) are its own text nodes' (`childText`),
+        // never its whole text: a box that opens with the block, `<li><div><pre>…</pre> words
+        // </div></li>`, prints its words below the block as the walk reaches them.
+        if holdsCodeBlock(node, nodesById) {
+            func code(_ id: String) -> Bool { nodesById[id].map { holdsCodeBlock($0, nodesById) } ?? false }
+            var heldBelow: [String] = []
+            if let text = proseLine(node, nodesById, options, &consumed, &heldBelow, printed: printed,
+                                    endsLine: { blocksBesideCode.contains($0.element.tagName.lowercased()) }) {
+                return bullet + " " + text + ariaCurrentMarker(node)
+            }
+            // Its opening words a paragraph that prints its own text, no node under it giving the
+            // line a word (its one kept node an anchor the page shows only on hover): that text
+            // is the item's line, not a bare marker with the words below it.
+            if let first = node.children.lazy.compactMap({ nodesById[$0] }).first,
+               let text = openingParagraphText(first, nodesById) {
+                func take(_ node: DomNode) {
+                    consumed.insert(node.id)
+                    for id in node.children { if let child = nodesById[id] { take(child) } }
+                }
+                take(first)
+                return bullet + " " + text + ariaCurrentMarker(node)
+            }
+            let others = node.children.contains { nodesById[$0] != nil && !code($0) }
+            let text = others ? "" : normalizeWhitespace(node.element.childText ?? "")
+            return bullet + (text.isEmpty ? "" : " " + text) + ariaCurrentMarker(node)
+        }
+        let text = contentText(node)
+        return bullet + " " + text + ariaCurrentMarker(node)
     }
 
     // Containers and cells render nothing on their own line; their content is folded into the row.
@@ -1831,11 +2244,11 @@ func renderFullNode(
     }
 
     if inlineTextTags.contains(tag) && node.positioning.isVisible {
-        let text = proseLine(node, nodesById, options, &consumed, &leadingWrappers) ?? contentText(node)
+        let text = proseLine(node, nodesById, options, &consumed, &leadingWrappers, printed: printed, opensPastBlock: true) ?? contentText(node)
         return text.isEmpty ? "" : text
     }
     if inlineSentenceTags.contains(tag), node.positioning.isVisible, isInlineSentence(node, nodesById) {
-        return (proseLine(node, nodesById, options, &consumed, &leadingWrappers) ?? "") + ariaCurrentMarker(node)
+        return (proseLine(node, nodesById, options, &consumed, &leadingWrappers, printed: printed) ?? "") + ariaCurrentMarker(node)
     }
     // AN ELEMENT MARKED CURRENT THAT RENDERS NOTHING OF ITS OWN -- a pager's `<span
     // aria-current="page">2</span>`, whose text node would print "2" on its own line with
@@ -1887,17 +2300,26 @@ public func serializeFullMarkdown(_ nodes: [DomNode], _ options: DomSerializeOpt
         // the walker does not print the same sentence again fragment by fragment.
         var consumed = Set<String>()
         var leadingWrappers: [String] = []
-        let rendered = renderFullNode(node, listLevel, nodesById, options, &consumed, &leadingWrappers)
+        // What the walker printed already keeps a line from printing it again around a code block
+        // (``proseLine``): a read that does not ask for blocks reads as it did before them.
+        let rendered = renderFullNode(node, listLevel, nodesById, options, &consumed, &leadingWrappers,
+                                      printed: options.codeBlocks ? visited : [])
         visited.formUnion(consumed)
         // The node's own line waits until the children holding its LEADING promoted wrappers
         // (``proseLine``) have been walked, so their lines print above it. No child before the
         // last of them gave the line anything, and every child is still walked exactly as before
         // -- same keys, same order, same dedup -- so only the place of this one line changes.
+        // A code block's lines are the only ones that may open a fence; on a read that asks for
+        // blocks every other line that looks like one is escaped (``escapingCodeFences``), and on
+        // any other read it prints as it did before blocks. A block with nothing to print has no
+        // leaf line either: its text would be the code flattened.
         var ownLine: String?
+        let isCodeBlock = node.content.preformatted != nil
+        func pageText(_ line: String) -> String { options.codeBlocks ? escapingCodeFences(line) : line }
         if !rendered.isEmpty {
-            ownLine = rendered
-        } else if let contentLine = contentLeafLine(node, listLevel, nodesById, emittedAncestorKeys) {
-            ownLine = contentLine
+            ownLine = isCodeBlock ? rendered : pageText(rendered)
+        } else if !isCodeBlock, let contentLine = contentLeafLine(node, listLevel, nodesById, emittedAncestorKeys) {
+            ownLine = pageText(contentLine)
         }
         if leadingWrappers.isEmpty, let line = ownLine {
             output.append(line)

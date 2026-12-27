@@ -555,6 +555,10 @@ nonisolated struct CDPDomTreeScriptProvider: DomTreeScriptProvider {
     func buildDomTreeScript(highlight: Bool, focusInteractive: Bool) -> String {
         buildAgentDomTreeScript(highlight: highlight, focusInteractive: focusInteractive)
     }
+
+    func buildDomTreeScript(highlight: Bool, focusInteractive: Bool, codeBlocks: Bool) -> String {
+        buildAgentDomTreeScript(highlight: highlight, focusInteractive: focusInteractive, codeBlocks: codeBlocks)
+    }
 }
 
 /// An ``AgentBridgeBackend`` that drives a single ``CDPTabHandle`` over its flat
