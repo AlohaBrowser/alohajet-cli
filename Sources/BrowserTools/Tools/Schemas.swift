@@ -289,6 +289,70 @@ private let nativeToolSchemaTable: [String: NativeToolSchema] = Dictionary(
         NativeToolSchema(name: "page_upload", description: pageUploadDescription, inputSchema: pageUploadSchema)
     ].map { ($0.name, $0) })
 
+// THE SNAPSHOT TOOLS describe themselves in terms of what the model has in hand: a page that came
+// back as an outline, with §N sections and TN tables, and ids it can act on. Their own table, so
+// that every derivation of the nine above -- the wire surface, the generated docs, `tools/list`
+// with the option off -- is untouched by them.
+
+private let pageGrepDescription =
+    "Find lines on the page in use, the way grep finds them in a file. Searches the line-numbered snapshot of the page "
+    + "that the last manage_tabs read or open, or page action, returned (a big page comes back as an outline of that "
+    + "snapshot), and returns each matching line with its line number, the lines around it, the section it is in and, "
+    + "inside a table, the table's header row. If the page has changed since, a fresh snapshot is taken first and the "
+    + "result says so. Ids in the lines work with page_click, page_type, page_select and get_text. Use it to find a row, "
+    + "a button or a fact on a long page instead of reading the whole page again."
+
+private let pageGrepSchema = objectSchema([
+    ("pattern", schemaField(
+        type: "string",
+        description: "What to find. By default plain text, matched anywhere in a line, ignoring case. "
+            + "With regex true, a regular expression matched against each line, ignoring case.")),
+    ("regex", schemaField(
+        type: "boolean",
+        description: "Treat pattern as a regular expression (for example \"price|cost\" or \"^#\"). Default false: plain text.",
+        defaultValue: .bool(false))),
+    ("context", schemaField(
+        type: "integer",
+        description: "Lines to show before and after each match.",
+        defaultValue: .number(2),
+        minimum: 0,
+        maximum: 10)),
+    ("max_matches", schemaField(
+        type: "integer",
+        description: "The most matches to show; the rest are counted, not shown.",
+        defaultValue: .number(30),
+        minimum: 1,
+        maximum: 100))
+], required: ["pattern"])
+
+private let pageReadDescription =
+    "Read part of the page in use from the same line-numbered snapshot page_grep searches: a range of lines, or one "
+    + "section or table whole. Pass from (with an optional to), or section; one of the two is required. A long page "
+    + "comes back from manage_tabs as an outline listing its sections as §N and its tables as TN, with their line "
+    + "ranges; those are what section takes. Returns at most 150 lines per call and says where to continue. If the "
+    + "page has changed since, a fresh snapshot is taken first and the result says so."
+
+private let pageReadSchema = objectSchema([
+    ("from", schemaField(
+        type: "integer",
+        description: "The first line to read, counting from 1. Either from or section is required.",
+        minimum: 1)),
+    ("to", schemaField(
+        type: "integer",
+        description: "The last line to read, inclusive. Default: from + 149.",
+        minimum: 1)),
+    ("section", schemaField(
+        type: "string",
+        description: "A section or table to read whole: \"§3\" or \"T1\" as the outline lists them, or words from a "
+            + "heading (ignoring case; the first heading containing them). Either from or section is required."))
+], required: [])
+
+private let pageOutlineToolSchemaTable: [String: NativeToolSchema] = Dictionary(
+    uniqueKeysWithValues: [
+        NativeToolSchema(name: "page_grep", description: pageGrepDescription, inputSchema: pageGrepSchema),
+        NativeToolSchema(name: "page_read", description: pageReadDescription, inputSchema: pageReadSchema)
+    ].map { ($0.name, $0) })
+
 /// The wire surface a consumer can pin: tool name -> parameter name -> that parameter's enum
 /// values, empty when it has none. Derived from the schemas above, so it cannot drift from what
 /// is actually advertised.
@@ -333,8 +397,18 @@ public func getNativeAgentToolSchemas() -> [NativeToolSchema] {
     }
 }
 
+/// ``getNativeAgentToolSchemas()``, followed by the two snapshot tools (``pageOutlineToolNames``)
+/// when `includePageOutline` is true. False is exactly the nine.
+public func getNativeAgentToolSchemas(includePageOutline: Bool) -> [NativeToolSchema] {
+    guard includePageOutline else { return getNativeAgentToolSchemas() }
+    return getNativeAgentToolSchemas() + pageOutlineToolNames.map { name in
+        pageOutlineToolSchemaTable[name] ?? NativeToolSchema(name: name)
+    }
+}
+
+/// Looks a schema up by name, the snapshot tools included: naming a tool is not advertising it.
 public func getNativeAgentToolSchema(_ name: String) -> NativeToolSchema? {
-    nativeToolSchemaTable[name]
+    nativeToolSchemaTable[name] ?? pageOutlineToolSchemaTable[name]
 }
 
 /// Whether a tool only observes the page, for an MCP host's `readOnlyHint`.
@@ -355,5 +429,9 @@ public let nativeAgentToolReadOnlyHints: [String: Bool] = [
     "page_navigate": false,
     "page_press_keys": false,
     "page_wait_for": true,
-    "page_upload": false
+    "page_upload": false,
+    // The snapshot tools only read. Listed here for whoever advertises them; with page outlines
+    // off nothing does, and nothing reads these two entries.
+    "page_grep": true,
+    "page_read": true
 ]

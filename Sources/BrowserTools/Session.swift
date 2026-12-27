@@ -37,6 +37,17 @@ public extension AgentWebExtractionOptions {
         extractSiteJson: false,
         defaultIncludeScreenshot: false,
         batchHints: true)
+
+    /// ``enriched``, with `pageOutline` taken from `ALOHAJET_PAGE_OUTLINE`
+    /// (``pageOutlineEnabledInEnvironment()``): what this package's MCP server runs with. Not its
+    /// one-shot commands: an outline points to page_grep and page_read, which only a long-lived
+    /// host serves. `enriched` itself leaves page outlines off -- they are an experiment, and a
+    /// library consumer opts in by setting the field.
+    static func enrichedFromEnvironment() -> AgentWebExtractionOptions {
+        var options = AgentWebExtractionOptions.enriched
+        options.pageOutline = pageOutlineEnabledInEnvironment()
+        return options
+    }
 }
 
 public enum BrowserToolSessionError: Error, CustomStringConvertible, Sendable {
@@ -122,7 +133,9 @@ public struct AgentOwnedTabs: Sendable {
         self.networkDir = networkDir
         self.webExtractionOptions = webExtractionOptions
         self.webSocketEndpoint = webSocketEndpoint
-        self.tools = Dictionary(uniqueKeysWithValues: getNativeAgentTools().map { ($0.name, $0) })
+        // The snapshot tools are registered whatever the options say, and advertised only when
+        // `pageOutline` is on (``toolNames``): an unadvertised tool is reached only by name.
+        self.tools = Dictionary(uniqueKeysWithValues: getNativeAgentTools(includePageOutline: true).map { ($0.name, $0) })
         if let networkDir {
             try? FileManager.default.createDirectory(atPath: networkDir, withIntermediateDirectories: true)
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: networkDir)
@@ -268,8 +281,12 @@ public struct AgentOwnedTabs: Sendable {
             webExtractionOptions: webExtractionOptions, webSocketEndpoint: endpoint)
     }
 
-    public var toolNames: [String] { nativeAgentToolNames }
-    public var toolSchemas: [NativeToolSchema] { getNativeAgentToolSchemas() }
+    public var toolNames: [String] {
+        webExtractionOptions.pageOutline ? nativeAgentToolNames + pageOutlineToolNames : nativeAgentToolNames
+    }
+    public var toolSchemas: [NativeToolSchema] {
+        getNativeAgentToolSchemas(includePageOutline: webExtractionOptions.pageOutline)
+    }
     public func toolSchema(_ name: String) -> NativeToolSchema? { getNativeAgentToolSchema(name) }
 
     /// The tabs model the tools act on, for a caller that needs the tabs themselves rather

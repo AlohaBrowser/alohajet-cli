@@ -368,7 +368,11 @@ func provisionedExecutablePath() async throws -> String {
     return try await provisioner.resolveExecutablePath()
 }
 
-func connect(_ args: Args) async throws -> BrowserToolSession {
+/// `webExtractionOptions`: how reads render. A one-shot command keeps `.enriched`, page outlines
+/// off whatever the environment says: an outline points to page_grep and page_read, which no
+/// command here runs, and each command is a process of its own with nothing kept between them.
+/// The MCP server, which serves those two tools, passes ``AgentWebExtractionOptions/enrichedFromEnvironment()``.
+func connect(_ args: Args, webExtractionOptions: AgentWebExtractionOptions = .enriched) async throws -> BrowserToolSession {
     // Parsed HERE, not inside `launch()`. It used to be read on the launch path only,
     // which had two consequences: `--port frotz` was silently ignored whenever a shared
     // browser was already running, and when it was not, the `CLIError` it throws fell
@@ -394,7 +398,8 @@ func connect(_ args: Args) async throws -> BrowserToolSession {
             return try await BrowserToolSession.launch(
                 executablePath: try await provisionedExecutablePath(),
                 headless: !args.has("--no-headless"),
-                port: requestedPort)
+                port: requestedPort,
+                webExtractionOptions: webExtractionOptions)
         } catch let error as ChromiumProvisionerError {
             throw CLIError(message: error.description, code: exitUnreachable)
         } catch let error as BrowserToolSessionError {
@@ -408,11 +413,13 @@ func connect(_ args: Args) async throws -> BrowserToolSession {
         do {
             if endpoint.hasPrefix("ws://") || endpoint.hasPrefix("wss://") {
                 return try await BrowserToolSession.attach(
-                    webSocketURL: endpoint, agentOwnedTabs: recordedOwnership)
+                    webSocketURL: endpoint, webExtractionOptions: webExtractionOptions,
+                    agentOwnedTabs: recordedOwnership)
             }
             if let port = Int(endpoint) {
                 return try await BrowserToolSession.attach(
-                    port: port, agentOwnedTabs: recordedOwnership)
+                    port: port, webExtractionOptions: webExtractionOptions,
+                    agentOwnedTabs: recordedOwnership)
             }
             let parts = endpoint.split(separator: ":")
             guard parts.count == 2, let port = Int(parts[1]) else {
@@ -421,7 +428,8 @@ func connect(_ args: Args) async throws -> BrowserToolSession {
                     code: exitUsage)
             }
             return try await BrowserToolSession.attach(
-                host: String(parts[0]), port: port, agentOwnedTabs: recordedOwnership)
+                host: String(parts[0]), port: port, webExtractionOptions: webExtractionOptions,
+                agentOwnedTabs: recordedOwnership)
         } catch let error as BrowserToolSessionError {
             throw CLIError(message: error.description, code: exitUnreachable)
         }
@@ -465,7 +473,8 @@ func connect(_ args: Args) async throws -> BrowserToolSession {
     // lock on the state file if that ever bites; a human typing commands cannot hit it.
     if let browser = readSharedState(), let port = browser.port {
         if let session = try? await BrowserToolSession.attach(
-            port: port, ownsBrowser: true, agentOwnedTabs: recordedOwnership) {
+            port: port, webExtractionOptions: webExtractionOptions,
+            ownsBrowser: true, agentOwnedTabs: recordedOwnership) {
             return adopt(session)
         }
         // The recorded browser is not answering, so it is gone — but a browser killed by

@@ -38,7 +38,9 @@ final class CDPAgentDOMSnapshotting: AgentDOMSnapshotting {
         return ToolABI.InteractMarkdownResult(
             markdown: result.markdown,
             screenshot: result.screenshot,
-            diagnostics: diagnostics
+            diagnostics: diagnostics,
+            snapshotMarkdown: result.snapshotMarkdown,
+            formFieldTrailer: result.formFieldTrailer
         )
     }
 }

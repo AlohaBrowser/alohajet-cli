@@ -1561,15 +1561,23 @@ private let clingingPunctuation: Set<Character> = [".", ",", ";", ":", "!", "?",
 /// every interactive descendant (right for a control's label, fatal for a sentence). So a
 /// paragraph with inline `<a>`s came back as the sentence TWICE — once without `<b>`, once with —
 /// and with every link's words deleted from both, then a third time as one line per fragment.
+///
+/// `leadingWrappers` receives, in document order, the children of the block after which the
+/// walker prints the block's line: those holding a promoted text wrapper that OPENS the block
+/// (see the wrapper branch below), so the wrapper's line prints above the block's, not below.
+/// A heading never moves its line (``renderFullNode`` drops what it receives here).
 private func proseLine(
     _ node: DomNode,
     _ nodesById: [String: DomNode],
     _ options: DomSerializeOptions,
-    _ consumed: inout Set<String>
+    _ consumed: inout Set<String>,
+    _ leadingWrappers: inout [String]
 ) -> String? {
     var parts: [String] = []
     var seen = Set<String>()    // recursion guard
     var taken = Set<String>()   // ids folded into this line — the walker must not print them again
+    var leading: [String] = []                              // direct wrappers met before any part
+    var wrappers: [(wrapper: DomNode, child: String)] = []  // every wrapper met, under which child
     func markTaken(_ node: DomNode) {
         for id in node.children where nodesById[id] != nil && !seen.contains(id) {
             seen.insert(id)
@@ -1577,7 +1585,7 @@ private func proseLine(
             if let grandchild = nodesById[id] { markTaken(grandchild) }
         }
     }
-    func visit(_ id: String) {
+    func visit(_ id: String, under top: String?) {
         guard let child = nodesById[id], !seen.contains(id) else { return }
         seen.insert(id)
         taken.insert(id)
@@ -1600,8 +1608,19 @@ private func proseLine(
             // text) is left to the walker, which already dedups its redundant `{aloha-id}` label
             // line against the content line above it. Only a genuinely actionable element is
             // folded in here.
+            //
+            // One that OPENS the block -- nothing of the line comes before it -- is printed by
+            // the walker above the line rather than below it. Below, it sat directly over the
+            // NEXT entry and read as that entry's: in a reference manual, `<p><span>Changed in
+            // version 2.4: </span>The result is now ...</p>` printed the paragraph, then
+            // `[Changed in version 2.4:]` right above the next function's signature. When the
+            // line is built here only a direct child counts: it is the only kind the walker
+            // reaches (one under a folded element is never walked). The line itself is
+            // unchanged; only its place moves.
             if dedupWrapperTags.contains(childTag), !isToggleProxy(child) {
                 taken.remove(id)
+                if top == nil, parts.isEmpty { leading.append(id) }
+                wrappers.append((child, top ?? id))
                 return
             }
             let line = emitInViewportElement(child, 0, nodesById, options)
@@ -1620,11 +1639,15 @@ private func proseLine(
             if !own.isEmpty { parts.append(own) }
             return
         }
-        for grandchild in child.children { visit(grandchild) }
+        for grandchild in child.children { visit(grandchild, under: top ?? id) }
     }
-    for childId in node.children { visit(childId) }
-    if parts.isEmpty { return nil }
+    for childId in node.children { visit(childId, under: nil) }
+    if parts.isEmpty {
+        leadingWrappers.append(contentsOf: wrappersOpening(node, wrappers, nodesById))
+        return nil
+    }
     consumed.formUnion(taken)
+    leadingWrappers.append(contentsOf: leading)
     // The whitespace that separated the original nodes is already gone (`normalizeWhitespace`),
     // so the parts are rejoined with a single space — except before clinging punctuation
     // ("… the community. It uses …", not "… the community . It …").
@@ -1650,12 +1673,93 @@ private func proseLine(
     return truncateText(joined, fullContentTextCap)
 }
 
+/// For a block whose line is its OWN text (``proseLine`` found no part to build it from, as when
+/// the walk kept only a wrapper because the paragraph's one text node repeats its text): the
+/// children, in order, holding wrappers that open that text. Nothing is folded here, so every
+/// child stays the walker's -- one under another element too -- and a wrapper comes first only when
+/// the text starts with the words of every wrapper before it and its own, which the in-page
+/// collector writes in document order. A child holding a wrapper that does not come first is never
+/// returned, nor anything after it.
+///
+/// The text is the only clue to where a wrapper stands, so a wrapper comes first only when that clue
+/// can be trusted:
+/// - It is a wrapper the walker PROMOTED for its text (``isPromotedTextWrapper``). The collector
+///   leaves a control's words out of its block's text, so text that starts with a control's label
+///   is the block's own opening words, not the control: `<p>Read more about the return policy.
+///   <span role="button">Read more</span></p>` would put the trailing button above the paragraph.
+/// - Its words are in the text once, and the block's own text does not start with them. A
+///   trailing note that repeats the paragraph's opening words (`<p>Changed in version 2.4: see
+///   the note.<span>Changed in version 2.4:</span></p>`) matches the start as well as the end.
+///   The second test also catches a control the walker sent no attribute for: its words are not
+///   in the text, so the block's own words are what match.
+///
+/// Only a wrapper with nothing kept under it can come first here, so the walker prints its label and
+/// nothing else, and its words are all of its text. And nothing is returned when the wrappers
+/// ARE the whole text: the walker then drops the label as a repeat of the line.
+private func wrappersOpening(
+    _ block: DomNode,
+    _ wrappers: [(wrapper: DomNode, child: String)],
+    _ nodesById: [String: DomNode]
+) -> [String] {
+    let whole = dedupKey(contentText(block))
+    let own = dedupKey(normalizeWhitespace(block.element.childText ?? ""))
+    var rest = whole
+    var leading = 0
+    for (wrapper, _) in wrappers {
+        guard !wrapper.children.contains(where: { nodesById[$0] != nil }), isPromotedTextWrapper(wrapper) else { break }
+        let key = dedupKey(normalizeWhitespace(elementText(wrapper)))
+        guard !key.isEmpty, rest.hasPrefix(key),
+              whole.components(separatedBy: key).count == 2, !own.hasPrefix(key) else { break }
+        rest.removeFirst(key.count)
+        leading += 1
+    }
+    guard !rest.isEmpty else { return [] }
+    var children: [String] = []
+    var index = 0
+    while index < leading {
+        let child = wrappers[index].child
+        guard let last = wrappers.lastIndex(where: { $0.child == child }), last < leading else { break }
+        children.append(child)
+        index = last + 1
+    }
+    return children
+}
+
+/// The tags the in-page walker promotes to "interactive" for carrying text alone (more than 15
+/// characters; `button` aside, which is no wrapper). A kept wrapper of any other tag is a control.
+private let textPromotedTags: Set<String> = ["span", "li", "h1", "h2", "h3", "h4", "h5", "h6"]
+
+/// The roles that make the in-page collector take an element for a control (its
+/// `INTERACTIVE_ROLES`), and so leave its words out of the text of the block around it.
+private let controlRoles: Set<String> = [
+    "button", "link", "menuitem", "menuitemradio", "menuitemcheckbox", "radio", "checkbox", "tab", "switch",
+    "slider", "spinbutton", "combobox", "searchbox", "textbox", "listbox", "option", "scrollbar",
+]
+
+/// Whether a kept wrapper is one the walker promoted for its text rather than a control: a
+/// promotable tag with none of the attributes that make an element clickable or focusable -- a
+/// control role, a `tabindex`, an inline handler, `contenteditable`, a pressed, checked or popup
+/// state. The walker sends an element's attributes when it carries a role, a `tabindex`, an
+/// `onclick` or one of those states; a control it sends none for is caught by the text tests in
+/// ``wrappersOpening``.
+private func isPromotedTextWrapper(_ node: DomNode) -> Bool {
+    guard textPromotedTags.contains(node.element.tagName.lowercased()) else { return false }
+    let attributes = node.element.attributes
+    if let role = attributes["role"], controlRoles.contains(role.trimmingCharacters(in: .whitespaces).lowercased()) {
+        return false
+    }
+    if attributes.keys.contains(where: { $0.lowercased().hasPrefix("on") }) { return false }
+    if let editable = attributes["contenteditable"], editable.lowercased() != "false" { return false }
+    return !["tabindex", "aria-pressed", "aria-checked", "aria-haspopup"].contains { attributes[$0] != nil }
+}
+
 func renderFullNode(
     _ node: DomNode,
     _ depth: Int,
     _ nodesById: [String: DomNode],
     _ options: DomSerializeOptions = DomSerializeOptions(),
-    _ consumed: inout Set<String>
+    _ consumed: inout Set<String>,
+    _ leadingWrappers: inout [String]
 ) -> String {
     if node.nodeType == "TEXT_NODE" {
         if !node.positioning.isInViewport { return "" }
@@ -1682,7 +1786,13 @@ func renderFullNode(
     }
 
     if let prefix = headingPrefix(tag), node.positioning.isVisible {
-        let text = proseLine(node, nodesById, options, &consumed) ?? contentText(node)
+        // A heading's line always prints FIRST, its wrappers below it as they always were. The
+        // outline, page_read and page_grep start a section at its heading line, so a wrapper
+        // printed above it fell into the section before: `<h2><span role="button">Hide</span>
+        // Install ...</h2>` put `[Hide]` under the previous heading, and `<h2><span title="...">
+        // API</span> <a>¶</a></h2>` the span holding the heading's own title word.
+        var heldBelow: [String] = []
+        let text = proseLine(node, nodesById, options, &consumed, &heldBelow) ?? contentText(node)
         return text.isEmpty ? "" : "\(prefix) \(text)"
     }
 
@@ -1721,11 +1831,11 @@ func renderFullNode(
     }
 
     if inlineTextTags.contains(tag) && node.positioning.isVisible {
-        let text = proseLine(node, nodesById, options, &consumed) ?? contentText(node)
+        let text = proseLine(node, nodesById, options, &consumed, &leadingWrappers) ?? contentText(node)
         return text.isEmpty ? "" : text
     }
     if inlineSentenceTags.contains(tag), node.positioning.isVisible, isInlineSentence(node, nodesById) {
-        return (proseLine(node, nodesById, options, &consumed) ?? "") + ariaCurrentMarker(node)
+        return (proseLine(node, nodesById, options, &consumed, &leadingWrappers) ?? "") + ariaCurrentMarker(node)
     }
     // AN ELEMENT MARKED CURRENT THAT RENDERS NOTHING OF ITS OWN -- a pager's `<span
     // aria-current="page">2</span>`, whose text node would print "2" on its own line with
@@ -1776,12 +1886,22 @@ public func serializeFullMarkdown(_ nodes: [DomNode], _ options: DomSerializeOpt
         // A prose block renders its whole subtree into ONE line and reports those ids here, so
         // the walker does not print the same sentence again fragment by fragment.
         var consumed = Set<String>()
-        let rendered = renderFullNode(node, listLevel, nodesById, options, &consumed)
+        var leadingWrappers: [String] = []
+        let rendered = renderFullNode(node, listLevel, nodesById, options, &consumed, &leadingWrappers)
         visited.formUnion(consumed)
+        // The node's own line waits until the children holding its LEADING promoted wrappers
+        // (``proseLine``) have been walked, so their lines print above it. No child before the
+        // last of them gave the line anything, and every child is still walked exactly as before
+        // -- same keys, same order, same dedup -- so only the place of this one line changes.
+        var ownLine: String?
         if !rendered.isEmpty {
-            output.append(rendered)
+            ownLine = rendered
         } else if let contentLine = contentLeafLine(node, listLevel, nodesById, emittedAncestorKeys) {
-            output.append(contentLine)
+            ownLine = contentLine
+        }
+        if leadingWrappers.isEmpty, let line = ownLine {
+            output.append(line)
+            ownLine = nil
         }
         var nextKeys = emittedAncestorKeys
         var nextShown = shownTextKeys
@@ -1798,7 +1918,12 @@ public func serializeFullMarkdown(_ nodes: [DomNode], _ options: DomSerializeOpt
         let childListLevel = (tag == "ul" || tag == "ol") ? listLevel + 1 : listLevel
         for childId in node.children {
             walk(childId, childListLevel, nextKeys, nextShown)
+            if childId == leadingWrappers.last, let line = ownLine {
+                output.append(line)
+                ownLine = nil
+            }
         }
+        if let line = ownLine { output.append(line) }
     }
     for root in roots {
         walk(root.id, 0, [], [])

@@ -58,6 +58,31 @@ func resolveActivePageTab(
     requireReady: Bool = true,
     requireValidUrl: Bool = true
 ) async -> ResolvePageTabOutcome {
+    let tab: TabHandle
+    switch await resolveInUseTab(toolName, context, requireReady: requireReady, requireValidUrl: requireValidUrl) {
+    case let .failure(errorResult): return .failure(errorResult)
+    case let .success(resolved): tab = resolved
+    }
+    guard let cdpTab = tab as? CDPTabHandle else {
+        return .failure(RawToolResult(output: "\(toolName) failed: the active tab is not an interactive website tab.", isError: true))
+    }
+    return .success(ResolvedPageTab(tab: tab, cdpTab: cdpTab))
+}
+
+enum ResolveInUseTabOutcome {
+    case success(TabHandle)
+    case failure(RawToolResult)
+}
+
+/// ``resolveActivePageTab`` up to, and not including, requiring a CDP tab: the tab in use,
+/// found, URL-gated and awake. For a tool that needs only what every tab handle offers -- the
+/// snapshot tools read a page's markdown and nothing of the in-page runtime.
+func resolveInUseTab(
+    _ toolName: String,
+    _ context: ToolExecutionContext,
+    requireReady: Bool = true,
+    requireValidUrl: Bool = true
+) async -> ResolveInUseTabOutcome {
     guard let tabsWindow = context.services?.tabsService?.window else {
         return .failure(RawToolResult(output: "\(toolName) failed: the tabs service is not available.", isError: true))
     }
@@ -84,10 +109,7 @@ func resolveActivePageTab(
             return .failure(RawToolResult(output: "\(toolName) failed: tab \"\(activeTabId)\" could not wake: \(error).", isError: true))
         }
     }
-    guard let cdpTab = tab as? CDPTabHandle else {
-        return .failure(RawToolResult(output: "\(toolName) failed: the active tab is not an interactive website tab.", isError: true))
-    }
-    return .success(ResolvedPageTab(tab: tab, cdpTab: cdpTab))
+    return .success(tab)
 }
 
 func makePageBridge(_ cdpTab: CDPTabHandle, _ signal: AbortSignal, _ tracker: AnswerPageTracker) -> AgentBrowserBridge {

@@ -224,6 +224,11 @@ public nonisolated struct InteractMarkdownResult: Sendable {
     public var markdown: String
     public var screenshot: String?
     public var diagnostics: InteractMarkdownDiagnostics
+    /// The page after the legend and whitespace pass, BEFORE the observation cap and without the
+    /// form-field trailer. See ``ToolABI/InteractMarkdownResult/snapshotMarkdown``.
+    public var snapshotMarkdown: String = ""
+    /// The form-field trailer appended to `markdown`, alone; empty when there is none.
+    public var formFieldTrailer: String = ""
 }
 
 private extension ClickElementOptions {
@@ -1353,13 +1358,34 @@ public final class AgentDOMService {
             if !node.positioning.isVisible { continue }
             let raw = attrs["name"] ?? attrs["aria-label"] ?? attrs["placeholder"] ?? ""
             let name = raw.isEmpty ? "" : " (" + String(raw.prefix(40)) + ")"
-            let hidden = view.contains(node.id) ? "" : "  [not in the view above]"
+            let hidden = view.contains(node.id) ? "" : notInViewMarker
             lines.append("  " + node.id + name + " " + tag + hidden)
             if lines.count >= 12 { break }
         }
         if lines.isEmpty { return "" }
         return "FORM FIELDS ON THIS PAGE \u{2014} pass one of these ids to page_type:\n"
             + lines.joined(separator: "\n")
+    }
+
+    /// The marker ``formFieldTrailer(_:renderedInto:)`` puts on a field whose id the view lacks.
+    static let notInViewMarker = "  [not in the view above]"
+
+    /// `trailer` with every field's `[not in the view above]` marker recomputed against `view`.
+    ///
+    /// The trailer is built against the markdown the read returned. A caller that shows the model
+    /// something else in its place -- an outline of a big page -- has to re-ask the same question
+    /// of what it shows, or the marker would claim a field is visible when it is not. Each field
+    /// line is `  ID (name) tag`, the id first, so this reads the id back from the line it wrote
+    /// and asks only `view.contains(id)`, as the builder does. Lines it does not recognise, the
+    /// heading among them, pass through untouched.
+    static func remarkFormFieldTrailer(_ trailer: String, against view: String) -> String {
+        guard !trailer.isEmpty else { return trailer }
+        return trailer.components(separatedBy: "\n").map { line -> String in
+            guard line.hasPrefix("  ") else { return line }
+            let bare = line.hasSuffix(notInViewMarker) ? String(line.dropLast(notInViewMarker.count)) : line
+            guard let id = bare.dropFirst(2).split(separator: " ", maxSplits: 1).first, !id.isEmpty else { return line }
+            return view.contains(String(id)) ? bare : bare + notInViewMarker
+        }.joined(separator: "\n")
     }
 
     static func cappedObservation(markdown: String, tokenCount: Int, cap: Int?) -> (markdown: String, tokenCount: Int) {
@@ -1481,6 +1507,9 @@ public final class AgentDOMService {
             }
 
             try throwIfAborted(signal)
+            // The whole page, kept before the cap cuts its middle: a snapshot built from the
+            // capped text would be blind to exactly the rows a search over it is meant to reach.
+            let snapshotMarkdown = markdown
             var tokenCount = estimateTokenCount(markdown)
 
             // P0: cap this single observation to ALOHAJET_MAX_OBS_TOKENS so one huge
@@ -1529,7 +1558,9 @@ public final class AgentDOMService {
             // visible on screen so a read isn't just an imperceptible flash. // @allow
             try? await Task.sleep(nanoseconds: Self.readHighlightLingerNanos)
             await removeHighlights()
-            return InteractMarkdownResult(markdown: markdown, screenshot: screenshot, diagnostics: diagnostics)
+            return InteractMarkdownResult(
+                markdown: markdown, screenshot: screenshot, diagnostics: diagnostics,
+                snapshotMarkdown: snapshotMarkdown, formFieldTrailer: fields)
         } catch {
             await removeHighlights()
             throw error

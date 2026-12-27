@@ -262,7 +262,10 @@ func manageTabsRead(_ tabId: String, _ tabsWindow: TabsWindow, _ ctx: ManageTabs
 
 /// What `read` returns below the tab row: the viewport line, then the page. `open` puts it
 /// under its own row, so no result describes one tab twice.
-private func readPageBody(_ tab: TabHandle, _ tabsWindow: TabsWindow, _ ctx: ManageTabsActionContext, _ includeScreenshot: Bool) async -> TabToolResult {
+///
+/// `takenIntoUse`: the caller puts the tab in use right after this read (`open`), so it counts
+/// as the tab in use already.
+private func readPageBody(_ tab: TabHandle, _ tabsWindow: TabsWindow, _ ctx: ManageTabsActionContext, _ includeScreenshot: Bool, takenIntoUse: Bool = false) async -> TabToolResult {
     let tabsModel = tabsWindow.tabs
     if case let .rejected(reason) = validateTabUrl(TabUrlInput(url: tab.url)) {
         return TabToolResult(output: reason, isError: true)
@@ -331,9 +334,18 @@ private func readPageBody(_ tab: TabHandle, _ tabsWindow: TabsWindow, _ ctx: Man
                 let headingLine = await makePageBridge(cdpTab, ctx.abortSignal ?? AbortSignal(), ctx.answerPageTracker).mainHeadingReceiptLine()
                 if !headingLine.isEmpty { sections.append(headingLine) }
             }
-            sections.append("Interactive view: the page rendered as structural markdown — # headings, - list items, [text](href) links, | a | b | table rows, and plain paragraphs. Content is clean and id-free; every actionable element (link, button, input, select, landmark) carries a trailing {aloha-id=\"ID\" tag} marker. Use that id with page_click, page_type, page_select and get_text; to act on a row or a card, use the id on its own link or button trailer. The page tools address the tab currently in use — manage_tabs open and manage_tabs use both set it. Cross-origin iframe internals (payment widgets, embedded auth) cannot be inspected and carry no inner ids; do not read payment values back out.")
+            // Off unless a host asked for it, and then nil for a page small enough to show whole.
+            let outline = ctx.webExtractionOptions.pageOutline
+                ? await snapshotAndOutline(tab, interactResult, serializeOptions, ctx,
+                                           inUse: takenIntoUse || isInUse(tab, tabsModel, ctx)) : nil
+            sections.append("Interactive view: the page rendered as structural markdown — # headings, - list items, [text](href) links, | a | b | table rows, and plain paragraphs. Content is clean and id-free; every actionable element (link, button, input, select, landmark) carries a trailing {aloha-id=\"ID\" tag} marker. Use that id with page_click, page_type, page_select and get_text; to act on a row or a card, use the id on its own link or button trailer. The page tools address the tab currently in use — manage_tabs open and manage_tabs use both set it. Cross-origin iframe internals (payment widgets, embedded auth) cannot be inspected and carry no inner ids; do not read payment values back out."
+                + (outline == nil ? "" : " This page was too long to show whole, so below is its outline and first lines; page_grep finds any text or element on it and page_read shows any of its lines or sections."))
 
-            if !interactResult.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let outline {
+                // Still inside the interactive page fence: a host that finds a page in a result by
+                // that fence finds this one the same way.
+                sections.append(wrapInteractivePageMarkdown(outline))
+            } else if !interactResult.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 sections.append(wrapInteractivePageMarkdown(interactResult.markdown))
             } else if interactResult.diagnostics.domError != nil || interactResult.diagnostics.serializeError != nil {
                 let reason = interactResult.diagnostics.domError ?? interactResult.diagnostics.serializeError ?? "unknown"
@@ -390,6 +402,56 @@ private func readPageBody(_ tab: TabHandle, _ tabsWindow: TabsWindow, _ ctx: Man
     }
 }
 
+/// With `pageOutline` on: files this read as the tab's newest snapshot -- a small page too, so
+/// `page_grep` and `page_read` can answer about it -- and returns what to show in place of the
+/// page when it is too long to show whole: the outline, then the form fields marked against the
+/// outline. nil means the page is shown exactly as it would be with the option off.
+///
+/// "Too long" is over `ALOHAJET_PAGE_OUTLINE_MIN_TOKENS`, or over the observation cap when one is
+/// set and lower, or cut by that cap anyway. A page the cap would have cut is never shown cut: its
+/// middle is the part an outline and a search over the whole snapshot are for. The outline itself
+/// is held to that cap too (``PageOutline/Limits``).
+///
+/// Filed under `tab.id` read NOW, after the read: a tab opened in this call was addressed by a
+/// provisional id until the read attached it. The fingerprint is taken after the read too: the
+/// read stamps the ids it describes onto the page and the fingerprint covers them, so one taken
+/// before would never match again. A later search compares against it to tell whether these line
+/// numbers still describe the page.
+///
+/// `inUse`: whether page_grep and page_read, which answer about the tab in use, will answer
+/// about this tab. When not, the outline says to take it first.
+private func snapshotAndOutline(
+    _ tab: TabHandle, _ result: ToolABI.InteractMarkdownResult,
+    _ serializeOptions: DomSerializeOptions, _ ctx: ManageTabsActionContext, inUse: Bool
+) async -> String? {
+    // A host's own snapshotting may not separate the page from the trailer; then the markdown
+    // it returned is the only text there is, and nothing can be said about a cap.
+    let separated = !result.snapshotMarkdown.isEmpty
+    let text = separated ? result.snapshotMarkdown : result.markdown
+    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    let fingerprint = await (tab as? PageFingerprintReading)?.currentPageFingerprint(ctx.abortSignal)
+    let snapshot = pageSnapshotStore.store(
+        scope: ctx.sessionId, tabId: tab.id, url: tab.url,
+        title: tab.title?.isEmpty == false ? tab.title : nil,
+        text: text, fingerprint: fingerprint, serializeOptions: serializeOptions)
+
+    let trailer = separated ? result.formFieldTrailer : ""
+    let cutByCap = separated && result.markdown != text + (trailer.isEmpty ? "" : "\n" + trailer)
+    let limits = PageOutline.Limits.fromEnvironment()
+    guard snapshot.approxTokens > limits.threshold || cutByCap else { return nil }
+
+    let outline = PageOutline.render(snapshot, budget: limits.budget, notInUseTabId: inUse ? nil : tab.id)
+    let fields = AgentDOMService.remarkFormFieldTrailer(trailer, against: outline)
+    return fields.isEmpty ? outline : outline + "\n" + fields
+}
+
+/// Whether `tab` is the tab the page tools address, under whichever id the session holds for it:
+/// the id a tab was taken into use by can be one it has since replaced on attach.
+private func isInUse(_ tab: TabHandle, _ tabs: TabsModel, _ ctx: ManageTabsActionContext) -> Bool {
+    guard let inUse = inUseTabId(session: ctx.session, tabs: tabs) else { return false }
+    return inUse == tab.id || tabs.tab(inUse) === tab
+}
+
 private func viewportLine(_ tab: TabHandle) -> String? {
     guard let bounds = tab.viewportBounds(), bounds.width > 0, bounds.height > 0 else { return nil }
     return "Viewport: \(bounds.width)x\(bounds.height)"
@@ -433,7 +495,7 @@ func manageTabsOpen(_ url: String, _ tabsWindow: TabsWindow, _ ctx: ManageTabsAc
     // provisional id and acquires its real Chrome target id only when this read attaches
     // it. Naming the tab any earlier prints an id that dies with this process — which is
     // exactly what `Tab ID: tab-XXXX` was, an id `manage_tabs list` had never heard of.
-    let opened = await readPageBody(newTab, tabsWindow, ctx, includeScreenshot)
+    let opened = await readPageBody(newTab, tabsWindow, ctx, includeScreenshot, takenIntoUse: use)
     let tabId = newTab.id
     if use { session.setActiveBrowserTab(tabId) }
 
@@ -509,6 +571,9 @@ func manageTabsClose(_ tabId: String, _ tabsWindow: TabsWindow, _ ctx: ManageTab
 
     ctx.session.unregisterNetworkRecordingTab(tabId)
     ctx.session.clearActiveBrowserTabIfMatches(tabId)
+    // A closed tab's snapshot answers nothing any more, under either id it was addressed by.
+    pageSnapshotStore.evict(scope: ctx.sessionId, tabId: tab.id)
+    if tabId != tab.id { pageSnapshotStore.evict(scope: ctx.sessionId, tabId: tabId) }
     // The tab holding the agent's latest observation closes after the turn's answer receipts are
     // taken, when a runner asked for that (see `AnswerPageTracker`); to the agent it is closed now.
     // A deferred close still takes the tab out of use, as a close does, so the page tools do not

@@ -33,17 +33,28 @@ public nonisolated struct AgentWebExtractionOptions: Sendable, Equatable {
     /// is where the model is actually looking, and it costs nothing on the rounds where the model got it right.
     /// Baseline OFF, so the OFF path is byte-identical.
     public var batchHints: Bool
+    /// Return a big page as an outline plus its first lines, and keep a line-numbered snapshot of
+    /// every page read so `page_grep` and `page_read` can answer from it.
+    ///
+    /// WHY AN OUTLINE. A page over a few thousand tokens rides in the context for every remaining
+    /// round, and on a big table or a long document most of it is never looked at again. An
+    /// outline says where things are, and the two snapshot tools fetch only the part the task
+    /// needs — the way a coding agent reads a large source file. An experiment: baseline OFF, so
+    /// the OFF path is byte-identical, and `.enriched` does not turn it on; a host sets it.
+    public var pageOutline: Bool
 
     public init(
         cleanDom: Bool = false,
         extractSiteJson: Bool = false,
         defaultIncludeScreenshot: Bool = true,
-        batchHints: Bool = false
+        batchHints: Bool = false,
+        pageOutline: Bool = false
     ) {
         self.cleanDom = cleanDom
         self.extractSiteJson = extractSiteJson
         self.defaultIncludeScreenshot = defaultIncludeScreenshot
         self.batchHints = batchHints
+        self.pageOutline = pageOutline
     }
 
     /// The all-baseline carrier (every improvement OFF, screenshot default `true`).
