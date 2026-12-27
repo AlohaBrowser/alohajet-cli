@@ -16,7 +16,8 @@ import ToolABI
 // talks to it directly. Nothing in this file implements MCP: no tools, no schemas, no
 // protocol handling — and no `BrowserToolSession`, which is the whole difference from
 // `MCPServer.swift` next door. That one IS a server: it serves this package's own nine
-// tools against a Chromium it launches itself. This is a pipe.
+// tools, and `page_grep` and `page_read` unless `ALOHAJET_PAGE_OUTLINE` turns page outlines
+// off, against a Chromium it launches itself. This is a pipe.
 //
 // It exists for exactly one client: Claude Desktop, whose `claude_desktop_config` parser
 // accepts `{command, args, env}` and NOTHING else — an entry carrying `type`/`url`/

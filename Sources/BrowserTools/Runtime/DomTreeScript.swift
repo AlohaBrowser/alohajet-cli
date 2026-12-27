@@ -38,7 +38,31 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
 
   const comprehensiveTextCache = new WeakMap();
   const descendantTextCache = new WeakMap();
+  // The same two texts as every read had them before inline code and a control's inner words
+  // joined them (`plain`): the tests that size an element by its words keep measuring these.
+  const plainComprehensiveTextCache = new WeakMap();
+  const plainDescendantTextCache = new WeakMap();
   const interactiveCache = new WeakMap();
+  // Elements `isInteractive` takes for interactive by a pointer cursor alone, inside an
+  // interactive ancestor: the `<code>` of `<a>the <code>fetch</code> API</a>` takes the link's
+  // cursor.
+  const cursorOnlyInteractive = new WeakSet();
+  // Elements whose text holds words a `plain` read leaves out (inline code, a control's inner
+  // words): only these are read a second time, plain.
+  const holdsNewWords = new WeakSet();
+  // Elements whose plain text found no words but read every text under them (the fallback of
+  // `getComprehensiveText`): that text holds every word already.
+  const plainReadsAll = new WeakSet();
+  // Elements whose descendants' text, inline code and all, the cap cut (`getFirstDescendantText`).
+  const cutWithNewWords = new WeakSet();
+  // The descendants' text and the element's text as the page sets them, where that differs from
+  // the text joined part by part: no space before punctuation the page sets right after the word
+  // before it (`setAgainst`, `aloha-shown`). Only for a text the read prints whole (1000
+  // characters and 100 over): a line cut short reads the text as sent, and a long text is built
+  // again for every element around it.
+  const shownDescendantTextCache = new WeakMap();
+  const shownComprehensiveTextCache = new WeakMap();
+  const SHOWN_TEXT_MAX = 1100;
   const codeBlockCache = new WeakMap();
   const caches = {
     boundingRects: new WeakMap(),
@@ -72,6 +96,9 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
   const ALWAYS_ACCEPTED_TAGS = new Set(["body", "div", "main", "article", "section", "nav", "header", "footer"]);
   const NEVER_ACCEPTED_TAGS = new Set(["script", "style", "link", "meta", "noscript", "template"]);
   const TEXT_CONTAINER_TAGS = new Set(["a", "button", "label", "option", "li", "p", "summary", "dt", "dd", "th", "td", "h1", "h2", "h3", "h4", "h5", "h6"]);
+  // The text containers the read prints as a line built from the nodes kept under them (the
+  // serializer's `proseLine`), not as a label of their own text.
+  const LINE_TEXT_TAGS = new Set(["p", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6"]);
   const EVENT_HANDLER_ATTRS = ["onclick", "onmousedown", "onmouseup", "ondblclick", "oncontextmenu", "onmouseenter", "onmouseleave", "onmouseover", "onmouseout", "onkeydown", "onkeyup", "onchange", "oninput", "onfocus", "onblur", "onpointerdown", "onpointerup", "onpointermove", "onpointerenter", "onpointerleave", "onpointerover", "onpointerout", "onpointercancel", "ontouchstart", "ontouchend", "ontouchmove", "ontouchcancel"];
   const DROPZONE_CLASS_HINTS = ["dropzone", "drop-zone", "file-drop", "file-upload", "upload-area", "drag-drop", "file-dropzone", "upload-zone", "drop-area"];
   const DRAG_EVENT_ATTRS = ["ondragover", "ondragenter", "ondragleave", "ondrop"];
@@ -155,6 +182,78 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
       }
     } catch (e) {}
     return null;
+  }
+
+  // A LABEL WHOSE FIELD'S LINE SAYS NONE OF ITS WORDS, shown: a list box the page gave no name of
+  // its own, whose line names its choice ("select"), or a button inside the label, whose line is
+  // its own text or name, or which prints no line ("button"). Null for any other field, which its
+  // label's words name -- a button with neither too (an icon alone, a title alone) that the walk
+  // prints (`printsAsControl`): it names it by the label's text (`findAssociatedLabelText`), and
+  // its line says the label's words. `wrapped`: only a field inside the label.
+  function fieldApartOf(label, wrapped) {
+    const control = label && label.control;
+    if (!control || !isElementVisible(control)) return null;
+    const inside = label.contains(control);
+    if (wrapped && !inside) return null;
+    const tag = control.tagName.toLowerCase();
+    if (tag === "button") {
+      if (!inside) return null;
+      const words = (label.textContent || "").replace(/\s+/g, " ").trim();
+      const namedByLabel = !control.getAttribute("aria-label") && !control.textContent && !!words
+        && findAssociatedLabelText(control) === words && printsAsControl(control);
+      return namedByLabel ? null : "button";
+    }
+    if (tag !== "select") return null;
+    return !control.getAttribute("aria-label") && !control.getAttribute("aria-labelledby") ? "select" : null;
+  }
+
+  // Whether a label's field takes the label's words for its name, and the walk prints it as a
+  // control (`printsAsControl`): the field's line says them (`aloha-field` `named`). Never one whose
+  // line says none of them (`fieldApartOf`).
+  function namesItsField(label) {
+    const control = label && label.control;
+    if (!control || !isElementVisible(control) || fieldApartOf(label, false)) return false;
+    const words = (label.textContent || "").replace(/\s+/g, " ").trim();
+    const unnamed = !control.getAttribute("aria-label") && !control.getAttribute("aria-labelledby");
+    return control.tagName.toLowerCase() !== "select" && unnamed && !control.textContent && !!words
+      && findAssociatedLabelText(control) === words && printsAsControl(control);
+  }
+
+  // Whether the line of a label's field says `text`, the label's one text, in the field's name: the
+  // name the page gave the field (`aria-label`), or for a field of no text of its own the text of
+  // its label (`findAssociatedLabelText`), which names it before an `aria-labelledby` does. A list
+  // box's line names its choice, never itself.
+  function fieldLineSays(label, text) {
+    const control = label && label.control;
+    if (!control || !isElementVisible(control) || isSelectElement(control) || !printsAsControl(control)) return false;
+    const name = control.getAttribute("aria-label") || (control.textContent ? "" : findAssociatedLabelText(control) || "");
+    const wordsOf = (value) => value.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+    const said = wordsOf(name), own = wordsOf(text || "");
+    for (let start = 0; own.length && start + own.length <= said.length; start++) {
+      if (own.every((word, k) => said[start + k] === word)) return true;
+    }
+    return false;
+  }
+
+  // Whether the walk prints a label's field as a control, by its name: a form field always (the
+  // walk's `isFormElement`), any other only when it is one (`isInteractive`), and only one the walk
+  // reaches (`walkReaches`). A disabled, `aria-disabled` or inert button, a meter, a progress bar,
+  // a field under an `aria-hidden` box print no line, and the label's words left to their name
+  // printed nowhere.
+  function printsAsControl(control) {
+    return walkReaches(control) && (isTextInput(control) || isMultilineInput(control) || isSelectElement(control)
+      || isFileInputLike(control) || isInteractive(control));
+  }
+
+  // Whether the walk reaches an element: neither it nor an element it stands under is one the walk
+  // leaves out with all it holds (`isElementAccepted`, `aria-hidden`), through the shadow roots on
+  // the way.
+  function walkReaches(element) {
+    for (let at = element; at; at = at.parentNode || at.host) {
+      if (at.nodeType !== Node.ELEMENT_NODE) continue;
+      if (!isElementAccepted(at) || at.getAttribute("aria-hidden") === "true") return false;
+    }
+    return true;
   }
 
   function getElementData(element) {
@@ -678,6 +777,7 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
       return true;
     if (hasInteractiveAncestor(element)) {
       const tabindex = element.getAttribute("tabindex");
+      if (cursorIsInteractive) cursorOnlyInteractive.add(element);
       return !(tabindex !== null && !Number.isNaN(parseInt(tabindex, 10))) && !cursorIsInteractive ? false : cursorIsInteractive;
     }
     interactiveCache.set(element, false);
@@ -967,16 +1067,174 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
     return false;
   }
 
-  function getFirstDescendantText(element) {
+  // INLINE CODE IS WORDS OF ITS LINE. A `<code>` in a sentence -- "defaults to <code>True</code>",
+  // "Run <code>make</code> first" -- is read like an `<em>`: a label, a row's cell or an item that
+  // left it out read "defaults to ." (py-typing's field table). Code in a `<pre>`, or a `<code>`
+  // that keeps its line breaks, is a listing: no label's words, as every read had it. Nor is code
+  // the page hides from the words around it (`aria-hidden`: an icon in a link's name).
+  function isInlineCode(el) {
+    if (el.closest && el.closest('[aria-hidden="true"]')) return false;
+    for (let at = el.parentNode; at; at = at.parentNode || at.host)
+      if (at.nodeType === Node.ELEMENT_NODE && at.tagName && at.tagName.toLowerCase() === "pre") return false;
+    try {
+      const ws = (getComputedStyleCached(el) || {}).whiteSpace || "";
+      if (/^pre|break-spaces/.test(ws) && (el.textContent || "").includes("\n")) return false;
+    } catch {}
+    return true;
+  }
+
+  // PUNCTUATION THE PAGE SETS AGAINST A WORD TAKES NO SPACE BESIDE IT. An element's text is its
+  // texts joined with a space, so `The theme, <code>light</code> or <code>dark</code>.` read
+  // "light or dark ." in a cell, an item, a label or a link's name, and a footnote's
+  // `[<span>6</span>]` read "[ 6 ]". Whether `textNode` opens with punctuation that closes (".",
+  // ")") or `previous`, the text before it under `root`, ends with a bracket that opens, and the
+  // page sets the two side by side: nothing between them but the edges of inline boxes -- no white
+  // space, no line break, no block, and no text the read leaves out (a link the text of a label
+  // skips). A space the page has stays.
+  const CLINGING_START = /^[.,;:!?)\]}%\u2019\u201D\u00BB]/;
+  const OPENING_END = /[(\[{\u2018\u201C\u00AB]$/;
+  function setAgainst(textNode, previous, root) {
+    const text = textNode.textContent || "", prior = previous.textContent || "";
+    if (/^\s/.test(text) || /\s$/.test(prior) || !(CLINGING_START.test(text) || OPENING_END.test(prior))) return false;
+    const inline = (el) => {
+      const display = (getComputedStyleCached(el) || {}).display || "inline";
+      return display.startsWith("inline") || display === "contents";
+    };
+    let at = textNode;
+    while (!at.previousSibling) {
+      at = at.parentNode;
+      if (!at || at === root || at.nodeType !== Node.ELEMENT_NODE || !inline(at)) return false;
+    }
+    let before = at.previousSibling;
+    while (before !== previous) {
+      if (!before || before.nodeType !== Node.ELEMENT_NODE || !inline(before)) return false;
+      before = before.lastChild;
+    }
+    return true;
+  }
+
+  // Whether `textNode` ends with a bracket or a quote that opens and the page sets the text after
+  // it right against it (`setAgainst`, the other way): nothing between them but the edges of
+  // inline boxes. A line built from the nodes under an element (`proseLine`) takes no space after
+  // it then (`aloha-opens`): `<h2>Head (<code>x</code>).</h2>` read "## Head ( x).". A space the
+  // page has stays: `( <code>x</code> )`, and a token of code beside a text node of white space.
+  function opensAgainstNext(textNode) {
+    const text = textNode.textContent || "";
+    if (/\s$/.test(text) || !OPENING_END.test(text)) return false;
+    const inline = (el) => {
+      const display = (getComputedStyleCached(el) || {}).display || "inline";
+      return display.startsWith("inline") || display === "contents";
+    };
+    let at = textNode;
+    while (!at.nextSibling) {
+      at = at.parentNode;
+      if (!at || at.nodeType !== Node.ELEMENT_NODE || !inline(at)) return false;
+    }
+    let after = at.nextSibling;
+    while (after && after.nodeType === Node.ELEMENT_NODE && inline(after)) after = after.firstChild;
+    return !!after && after.nodeType === Node.TEXT_NODE && /^\S/.test(after.textContent || "");
+  }
+
+  // A CONTROL'S INNER WORDS ARE ITS NAME. An element inside a link takes the link's pointer
+  // cursor, which `isInteractive` counts, and the name of the link left it out as a control of
+  // its own: `<a>Read <b>more</b> here</a>` was "[Read here]", `<a>the <code>fetch</code> API</a>`
+  // "[the API]". One that is interactive by nothing but that cursor, with no sign of a control
+  // of its own (`hasInteractiveSignals`: a handler, a tab stop, a role, a test id), and that
+  // shows in the line as words do -- inline, and shown -- is words. A block in it keeps out, as
+  // before (a card's heading), and so does what the page does not show: the `<p role="tooltip">`
+  // of a closed `<details>`, which has boxes but no pixels. Nor what the page hides from a
+  // control's name (`aria-hidden`): an icon font's ligature, `<span aria-hidden>arrow_forward</span>
+  // Next`, is a glyph on the page, and the link stays "[Next]".
+  function isWordsOfControl(el) {
+    if (!cursorOnlyInteractive.has(el) || hasInteractiveSignals(el)) return false;
+    if (el.closest && el.closest('[aria-hidden="true"]')) return false;
+    const style = getComputedStyleCached(el) || {};
+    const display = style.display || "inline";
+    if (!(display.startsWith("inline") || display === "contents")) return false;
+    if (style.visibility === "hidden" || style.visibility === "collapse") return false;
+    try {
+      if (typeof el.checkVisibility === "function" && !el.checkVisibility({ visibilityProperty: true })) return false;
+    } catch {}
+    return true;
+  }
+
+  // THE PARTS OF AN ELEMENT'S TEXT IT KEEPS (`getComprehensiveText`). Different collectors (direct
+  // text nodes, getFirstDescendantText, aria) can each add a text where one is a SUBSTRING of
+  // another — e.g. the direct text "Submitted by" plus the first-descendant text "Submitted by
+  // t3_… 3 years ago". The exact-match `seen` set misses that overlap, so the join reads
+  // "Submitted by Submitted by t3_…". Drop any part fully contained in a longer part; the longer
+  // one already carries it.
+  // With the words a plain read leaves out (`newWords`), a part can say another's words in other
+  // marks: a link's title "Iterating over `Option`" and its text "Iterating over
+  // <code>Option</code>", which read "Iterating over" alone before and was dropped as a
+  // substring. A part whose words, side by side, another part says goes too -- of two that say
+  // the same, the later. So does one that says the words of the element's text as a plain read
+  // has it -- its whole text (`plainRead`), or the text under it alone (`plainUnder`,
+  // `getFirstDescendantText`) beside a name the page gives it too (`aria-describedby`) -- which
+  // another part says with words put in among them: a link's title "the API" beside its text
+  // "the <code>fetch</code> API" named it "the API the fetch API". Beside such a name, with the
+  // words under it in spans a plain read skips (spans that take the link's pointer cursor), the
+  // plain read is that name, then the title: the title says the whole text past the name.
+  function keptTextParts(parts, newWords, plainRead, plainUnder) {
+    const wordsOf = (text) => text.toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
+    const partWords = newWords ? parts.map(wordsOf) : [];
+    const plainWords = newWords ? [wordsOf(plainRead || ""), wordsOf(plainUnder || "")] : [];
+    const saysRun = (run, whole) => {
+      for (let start = 0; start + run.length <= whole.length; start++) {
+        let k = 0;
+        while (k < run.length && whole[start + k] === run[k]) k++;
+        if (k === run.length) return true;
+      }
+      return false;
+    };
+    const saysInOrder = (run, whole) => {
+      let k = 0;
+      for (const word of whole) if (k < run.length && word === run[k]) k++;
+      return k === run.length;
+    };
+    return parts.filter(function (p, i) {
+      const pl = p.toLowerCase();
+      if (parts.some(function (q) { return q.length > p.length && q.toLowerCase().indexOf(pl) !== -1; })) return false;
+      if (!newWords || partWords[i].length === 0) return true;
+      const words = partWords[i];
+      if (partWords.some(function (q, j) {
+        return j !== i && (q.length > words.length || (q.length === words.length && j < i)) && saysRun(words, q);
+      })) return false;
+      const same = (a, b) => a.length === b.length && a.every(function (word, k) { return word === b[k]; });
+      const isPlainRead = plainWords.some(function (plain) {
+        if (same(words, plain)) return true;
+        // The whole plain read past the parts before this one that open it: the names the page
+        // gives the element.
+        let rest = plain;
+        for (let j = 0; j < i && rest.length > words.length; j++) {
+          const q = partWords[j];
+          if (q.length > 0 && q.length < rest.length && q.every(function (word, k) { return word === rest[k]; })) rest = rest.slice(q.length);
+        }
+        return same(words, rest);
+      });
+      return !(isPlainRead && partWords.some(function (q, j) { return j !== i && q.length > words.length && saysInOrder(words, q); }));
+    });
+  }
+
+  // `plain`: the text as every read had it before inline code and a control's inner words
+  // joined it (both left out).
+  function getFirstDescendantText(element, plain = false) {
     if (!element || element.nodeType !== Node.ELEMENT_NODE) return "";
-    const skipTags = new Set(["script", "style", "template", "noscript", "code"]);
-    const cached = descendantTextCache.get(element);
+    const skipTags = new Set(["script", "style", "template", "noscript"]);
+    const cache = plain ? plainDescendantTextCache : descendantTextCache;
+    const cached = cache.get(element);
     if (cached !== void 0) return cached;
     const parts = [];
     let collectedLength = 0;
     const maxLength = 3000;
     const maxNodes = 2000;
     let visited = 0;
+    let newWords = false;
+    // The parts the page sets right after the text before them (`setAgainst`), and the text node
+    // the last part came from, when it was the last part.
+    const against = new Set();
+    let lastText = null;
+    let lastTextAt = -1;
 
     function visit(node) {
       if (!node || collectedLength >= maxLength || visited++ >= maxNodes) return;
@@ -984,7 +1242,10 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
         const textNode = node;
         const text = (textNode.textContent || "").trim();
         if (text && hasVisibleTextRect(textNode)) {
+          if (!plain && lastText && lastTextAt === parts.length - 1 && setAgainst(textNode, lastText, element)) against.add(parts.length);
           parts.push(text);
+          lastText = textNode;
+          lastTextAt = parts.length - 1;
           collectedLength += text.length;
         }
         return;
@@ -993,6 +1254,10 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
       const el = node;
       const tag = el.tagName ? el.tagName.toLowerCase() : "";
       if (skipTags.has(tag)) return;
+      if (tag === "code") {
+        if (plain || !isInlineCode(el)) return;
+        newWords = true;
+      }
       // A code block inside prints as itself (`preformattedSegmentsOf`): a wrapper's label, a
       // list item's or a cell's text, never carries it again. Only one that prints: the text of
       // a `<pre>` that prints no block (no width or no height, under `aria-hidden`) is read
@@ -1022,15 +1287,42 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
         }
         return;
       }
-      if (el !== element && isInteractive(el)) return;
+      let expansion = "";
+      if (el !== element && isInteractive(el)) {
+        if (plain || !isWordsOfControl(el)) return;
+        newWords = true;
+        // An `<abbr>` in it reads as the page shows it, its expansion after it, as the line of
+        // its own it prints reads (`abbreviationLine`): "v (View this template)".
+        if (tag === "abbr") {
+          const title = (el.getAttribute("title") || "").replace(/\s+/g, " ").trim();
+          const shown = (el.textContent || "").replace(/\s+/g, " ").trim();
+          if (title && shown && title.toLowerCase() !== shown.toLowerCase()) expansion = "(" + title + ")";
+        }
+      }
       const children = el.childNodes;
       for (let i = 0; i < children.length && collectedLength < maxLength; i++) visit(children[i]);
+      if (expansion) {
+        parts.push(expansion);
+        collectedLength += expansion.length;
+      }
     }
 
     visit(element);
     const result = parts.join(" ").replace(/\s+/g, " ").trim();
-    descendantTextCache.set(element, result);
+    cache.set(element, result);
+    if (against.size && result.length <= SHOWN_TEXT_MAX) {
+      const shown = parts.map((part, i) => (i > 0 && !against.has(i) ? " " : "") + part).join("").replace(/\s+/g, " ").trim();
+      if (shown !== result) shownDescendantTextCache.set(element, shown);
+    }
+    if (newWords) holdsNewWords.add(element);
+    if (newWords && (collectedLength >= maxLength || visited > maxNodes)) cutWithNewWords.add(element);
     return result;
+  }
+
+  // The element's text as every read had it before inline code and a control's inner words
+  // joined it, given its text now (`full`).
+  function plainTextOf(element, full) {
+    return holdsNewWords.has(element) ? getComprehensiveText(element, true) : full;
   }
 
   function getAriaLabelledByText(element) {
@@ -1102,14 +1394,23 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
     return "";
   }
 
-  function getComprehensiveText(element) {
+  // `plain`: as every read had it before inline code and a control's inner words joined it
+  // (`getFirstDescendantText`).
+  function getComprehensiveText(element, plain = false) {
     if (!element) return "";
-    const cached = comprehensiveTextCache.get(element);
+    const cache = plain ? plainComprehensiveTextCache : comprehensiveTextCache;
+    const cached = cache.get(element);
     if (cached !== void 0) return cached;
     try {
       const tag = element.tagName ? element.tagName.toLowerCase() : "";
-      if (tag === "style" || tag === "script" || tag === "code") return "";
+      if (tag === "style" || tag === "script") return "";
+      if (tag === "code" && (plain || !isInlineCode(element))) return "";
     } catch {}
+    // Whether a text read here holds words a plain read leaves out (`holdsNewWords`).
+    let newWords = !plain && !!element.tagName && element.tagName.toLowerCase() === "code";
+    const marks = (el) => {
+      if (!plain && holdsNewWords.has(el)) newWords = true;
+    };
     const parts = [];
     const seen = new Set();
     function add(text) {
@@ -1129,7 +1430,10 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
         const maxIds = 5;
         for (let i = 0; i < ids.length && i < maxIds; i++) {
           const referenced = document.getElementById(ids[i]);
-          if (referenced) add(getComprehensiveText(referenced));
+          if (referenced) {
+            add(getComprehensiveText(referenced, plain));
+            marks(referenced);
+          }
         }
       }
     } catch {}
@@ -1144,7 +1448,10 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
         const maxIds = 5;
         for (let i = 0; i < ids.length && i < maxIds; i++) {
           const referenced = document.getElementById(ids[i]);
-          if (referenced) add(getComprehensiveText(referenced));
+          if (referenced) {
+            add(getComprehensiveText(referenced, plain));
+            marks(referenced);
+          }
         }
       }
     } catch {}
@@ -1199,7 +1506,8 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
         .join(" ");
     } catch {}
     try {
-      descendantText = getFirstDescendantText(element) || "";
+      descendantText = getFirstDescendantText(element, plain) || "";
+      marks(element);
     } catch {}
     const wordsInOrder = (part, whole) => {
       const want = part.toLowerCase().split(/\s+/).filter(Boolean);
@@ -1208,6 +1516,11 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
       for (const w of have) if (i < want.length && w === want[i]) i++;
       return want.length > 0 && i === want.length;
     };
+    // Cut at the cap with its inline code, the text under the element no longer says the
+    // element's own text in order, which the text without its code says: the element reads as a
+    // plain read has it (below), or its name said its words twice.
+    const cutApart = !plain && !!directText && cutWithNewWords.has(element) && !wordsInOrder(directText, descendantText)
+      && wordsInOrder(directText, getFirstDescendantText(element, true) || "");
     if (directText && !(descendantText && wordsInOrder(directText, descendantText))) add(directText);
     if (descendantText) add(descendantText);
     try {
@@ -1225,10 +1538,12 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
           if (node.nodeType === Node.ELEMENT_NODE) {
             const childEl = node;
             const childTag = childEl.tagName ? childEl.tagName.toLowerCase() : "";
-            if (childTag === "style" || childTag === "script" || childTag === "code") continue;
+            if (childTag === "style" || childTag === "script") continue;
+            if (childTag === "code" && (plain || !isInlineCode(childEl))) continue;
             // A code block at the top of the shadow root prints as itself, not in its host's text.
             if (childTag === "pre" && printsAsCodeBlock(childEl)) continue;
-            shadowParts.push(getComprehensiveText(childEl));
+            shadowParts.push(getComprehensiveText(childEl, plain));
+            marks(childEl);
           } else if (node.nodeType === Node.TEXT_NODE) {
             const text = (node.textContent || "").trim();
             if (text) shadowParts.push(text);
@@ -1238,13 +1553,28 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
         if (shadowText) add(shadowText);
       }
     } catch {}
+    // The parts of the element's text as the page sets them, where they differ from its texts
+    // joined with a space (`setAgainst`): the text under it, and the text of every node of an
+    // element that holds nothing but controls (`<td><a>Cell (<code>x</code>)</a></td>`, a
+    // paragraph around a checkbox's label), which read "Cell ( x )" in its row while the link's
+    // own line read "[Cell (x)]".
+    const shownParts = new Map();
     if (parts.length === 0)
       try {
         const fallbackParts = [];
+        const fallbackAgainst = new Set();
+        let lastText = null;
+        let lastTextAt = -1;
         const collect = (node) => {
           if (node.nodeType === Node.TEXT_NODE) {
             const text = (node.textContent || "").trim();
-            if (text) fallbackParts.push(text);
+            if (text) {
+              if (!plain && lastText && lastTextAt === fallbackParts.length - 1 && setAgainst(node, lastText, element))
+                fallbackAgainst.add(fallbackParts.length);
+              fallbackParts.push(text);
+              lastText = node;
+              lastTextAt = fallbackParts.length - 1;
+            }
             return;
           }
           if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -1273,18 +1603,34 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
         collect(element);
         const fallbackText = fallbackParts.join(" ").replace(/\s+/g, " ").trim();
         if (fallbackText) add(fallbackText);
+        if (fallbackAgainst.size && fallbackText.length <= SHOWN_TEXT_MAX)
+          shownParts.set(fallbackText, fallbackParts.map((part, i) => (i > 0 && !fallbackAgainst.has(i) ? " " : "") + part)
+            .join("").replace(/\s+/g, " ").trim());
+        if (plain) plainReadsAll.add(element);
       } catch {}
-    // Different collectors above (direct text nodes, getFirstDescendantText, aria) can each
-    // add a text where one is a SUBSTRING of another — e.g. the direct text "Submitted by"
-    // plus the first-descendant text "Submitted by t3_… 3 years ago". The exact-match `seen`
-    // set misses that overlap, so the join reads "Submitted by Submitted by t3_…". Drop any
-    // part fully contained in a longer part; the longer one already carries it.
-    const kept = parts.filter(function (p) {
-      const pl = p.toLowerCase();
-      return !parts.some(function (q) { return q.length > p.length && q.toLowerCase().indexOf(pl) !== -1; });
-    });
+    // A text a plain read takes from every text under the element, the words of its inner
+    // controls too, stays that text: `<div onclick><h3>Title</h3><a>More</a></div>` keeps "Title
+    // More", which the heading alone, now words of the box, would cut to "Title".
+    let plainRead = "";
+    if (newWords) {
+      const plainText = getComprehensiveText(element, true);
+      if (plainReadsAll.has(element) || cutApart) {
+        cache.set(element, plainText);
+        return plainText;
+      }
+      plainRead = plainText;
+    }
+    const kept = keptTextParts(parts, newWords, plainRead, newWords ? getFirstDescendantText(element, true) : "");
     const result = kept.join(" ").replace(/\s+/g, " ").trim();
-    comprehensiveTextCache.set(element, result);
+    cache.set(element, result);
+    // The same text with the descendants' text as the page sets it (`setAgainst`).
+    const shownUnder = plain || result.length > SHOWN_TEXT_MAX ? void 0 : shownDescendantTextCache.get(element);
+    if (shownUnder !== void 0 && descendantText.trim()) shownParts.set(descendantText.trim(), shownUnder);
+    if (!plain && shownParts.size && result.length <= SHOWN_TEXT_MAX) {
+      const shown = kept.map((part) => (shownParts.has(part) ? shownParts.get(part) : part)).join(" ").replace(/\s+/g, " ").trim();
+      if (shown !== result) shownComprehensiveTextCache.set(element, shown);
+    }
+    if (newWords) holdsNewWords.add(element);
     return result;
   }
 
@@ -2013,6 +2359,8 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
           const ws = (getComputedStyleCached(parent) || {}).whiteSpace || "";
           if (/^pre|break-spaces/.test(ws)) keepsLines = true;
         } catch {}
+      // The text node the text ends with (`aloha-opens`).
+      let endText = textNode;
       if (parent.children.length === 0) {
         const parts = Array.from(parent.childNodes)
           .filter((child) => child.nodeType === Node.TEXT_NODE && (child.textContent || "").trim());
@@ -2021,6 +2369,7 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
           text = keepsLines
             ? (parent.textContent || "").trim()
             : (parent.textContent || "").replace(/\s+/g, " ").trim();
+          endText = parts[parts.length - 1];
         }
       }
       // A one-character text is a separator or a stray glyph ("|", "·", "×") -- unless it is a
@@ -2044,6 +2393,7 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
 
       if (!hasVisibleTextRect(textNode)) return null;
 
+      let ownText = false;
       try {
         const parentTag = parent.tagName ? parent.tagName.toLowerCase() : "";
         if (TEXT_CONTAINER_TAGS.has(parentTag) || isInteractive(parent)) {
@@ -2063,7 +2413,58 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
           // the field's line, still carry it.
           const ownLine = () => CODE_BLOCKS && parentTag !== "td" && parentTag !== "th"
             && !(parentTag === "label" && parent.control) && !isInteractive(parent) && holdsVisiblePre(parent);
-          if ((directText === text || (fullText === text && hasFewChildren)) && !ownLine()) return null;
+          // A paragraph, a heading, a term or a description is read as a line built from the
+          // nodes under it as soon as one of them gives the line a word -- a link, an `<em>`, a
+          // `<code>` -- and its one text, dropped here as its label's, was then lost: `<p>See
+          // <a>the docs</a></p>` read "[the docs]", `<h4>Short <code>x</code></h4>` "#### x".
+          // Beside an element that shows it stays, marked as the element's own text
+          // (`aloha-own-text`): the line takes it in its place, and a line that takes nothing
+          // else prints the element's own text, as before.
+          //
+          // Only where the page shows the element: what a closed `<details>` holds has boxes but
+          // no pixels, and its paragraph's words were never the read's.
+          //
+          // A `<label>` that is no control of its own (a checkbox's or a radio's line is its text)
+          // keeps it the same way when no field's line says it (`fieldLineSays`): dropped here it
+          // was lost -- `<label for>Button <code>cfg</code></label>` beside its button read "cfg",
+          // and so did a label of no field, or of one the page named itself in other words
+          // (`aria-label`). Where the field's line says it, the text goes, as it went:
+          // `<label>Email <input aria-label="Email"></label>` reads the field alone, and so does a
+          // label that holds beside its field only what prints a line of its own (a button, a
+          // link) or words the field's name leaves out (a hint, a unit), which print as they did:
+          // `<label>Qty <input aria-label="Qty"> <span>pcs</span></label>` reads the field, then
+          // "pcs". It stays beside an inline element of the label whose words the field's name
+          // says too, whether the label names the field (`for`, around it) or the page does
+          // (`aria-label`): dropped, that element's words stood alone in front of the field -- "c"
+          // for `<p><label for>Path <code>c</code></label> <input></p>`, "r" for `<p><label>Range
+          // <var>r</var> <input type="range"></label></p>` -- where the line around the label now
+          // says its words in place, as it says those of a label of words alone.
+          const shownChild = (child) => {
+            const childTag = child.tagName.toLowerCase();
+            if (childTag === "br" || childTag === "wbr" || NEVER_ACCEPTED_TAGS.has(childTag)) return false;
+            if (child.getAttribute("aria-hidden") === "true") return false;
+            return isElementVisible(child) || (getComputedStyleCached(child) || {}).display === "contents";
+          };
+          const printsOwnLine = (child) => isInteractive(child) || printsAsControl(child)
+            || !!child.querySelector("a[href], button, input, select, textarea");
+          const besideFieldWords = () => Array.from(parent.children).some((child) => child !== parent.control
+            && !child.contains(parent.control) && shownChild(child) && !printsOwnLine(child)
+            && fieldLineSays(parent, child.textContent));
+          const keepsLabelText = () => !fieldLineSays(parent, text) || besideFieldWords();
+          const besideShownElement = () => (LINE_TEXT_TAGS.has(parentTag) || (parentTag === "label" && keepsLabelText()))
+            && !isInteractive(parent)
+            && (typeof parent.checkVisibility !== "function" || parent.checkVisibility({ visibilityProperty: true }))
+            && Array.from(parent.children).some(shownChild);
+          // A `<label>` around a field whose line says none of its words (`fieldApartOf`: a list
+          // box, a button) keeps its one text the same way: no field's name carries it, and dropped
+          // here it was lost -- `<p><label>Sort by <select>…</select></label></p>` read the box
+          // alone, and so did a label around a button anywhere. The line around it (a paragraph's,
+          // an item's, a row's, the label's own) takes it in its place.
+          const labelsApart = () => parentTag === "label" && !isInteractive(parent) && !!fieldApartOf(parent, true);
+          if ((directText === text || (fullText === text && hasFewChildren)) && !ownLine()) {
+            if (!besideShownElement() && !labelsApart()) return null;
+            ownText = true;
+          }
         }
 
         let ancestor = parent;
@@ -2117,7 +2518,9 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
         // not page chrome: the read keeps a lone "0" there (`border-spacing: 0`).
         attributes: Object.assign(
           keepsLines && text.includes("\n") ? { "aloha-pre": "1" } : {},
-          text.length < 3 && parent.closest && parent.closest("pre, code") ? { "aloha-code": "1" } : {})
+          text.length < 3 && parent.closest && parent.closest("pre, code") ? { "aloha-code": "1" } : {},
+          ownText ? { "aloha-own-text": "1" } : {},
+          !keepsLines && opensAgainstNext(endText) ? { "aloha-opens": "1" } : {})
       };
       const id = alohaIdFor(descriptor, null);
       nodeMap[id] = descriptor;
@@ -2272,6 +2675,28 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
       const isToggleRole = role === "switch" || role === "checkbox" || role === "radio" || !!hiddenToggle;
       const hasCheckedState = element.hasAttribute("aria-checked") || element.hasAttribute("aria-pressed");
       descriptor.isInteractive = isFormElement || hiddenToggle ? true : isInteractive(element);
+      // Words of the control around it (`isWordsOfControl`): its text is in that control's now, so
+      // the read prints it there and not again on a line of its own (the serializer's
+      // `wordsHeld`). Not part of the id (`alohaIdFor` never hashes attributes).
+      try {
+        if (descriptor.isInteractive && isWordsOfControl(element)) descriptor.attributes["aloha-words"] = "1";
+      } catch {}
+      // A LABEL'S FIELD, shown: whether the field's line says the label's words (`named`: its
+      // name is this label's text, as `findAssociatedLabelText` gave it, and the walk prints it,
+      // `printsAsControl`) or none of them (`select`, `button`: ``fieldApartOf``), so the read
+      // prints the label's words once (the serializer's `labelLine`). A label that holds the field
+      // it names says so (`aloha-field-inside`): the field's node is then under it.
+      try {
+        const control = lowerTag === "label" ? element.control : null;
+        if (control && isElementVisible(control)) {
+          const apart = fieldApartOf(element, false);
+          if (apart) descriptor.attributes["aloha-field"] = apart;
+          else if (namesItsField(element)) {
+            descriptor.attributes["aloha-field"] = "named";
+            if (element.contains(control)) descriptor.attributes["aloha-field-inside"] = "1";
+          }
+        }
+      } catch {}
       // The genuine actionable signal, captured BEFORE the text-content promotion below. Only
       // truly actionable elements are probed for occlusion: a covered paragraph promoted to
       // "interactive" purely for emission is not something to annotate as "dismiss to interact".
@@ -2285,14 +2710,29 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
       if (CODE_BLOCKS && !descriptor.comprehensiveText && descriptor.textContent && holdsVisiblePre(element)) descriptor.textContent = "";
       descriptor.textContent = descriptor.comprehensiveText || descriptor.textContent;
 
+      // The words that size the element: its text as it was before inline code and a control's
+      // inner words joined it (`plainTextOf`), so that which element is promoted to a label of
+      // its own, which is highlighted for lacking text, and which card is no label for the text
+      // under it stay what they were. The read prints the whole text. Read only where a test
+      // asks for it.
+      let sizing;
+      const sizingText = () => (sizing !== undefined ? sizing : (sizing = plainTextOf(element, descriptor.comprehensiveText || "")));
+
       // Never a line of code (a highlighter's span holding a long comment), nor an element
       // holding a code block (a list item whose label would swallow the code): both print as
       // part of the block.
-      if (!descriptor.isInteractive && (descriptor.comprehensiveText || "").length > 15) {
+      if (!descriptor.isInteractive) {
         const t = element.tagName.toLowerCase();
-        if (["span", "li", "h1", "h2", "h3", "h4", "h5", "h6", "button"].includes(t)
-          && !(CODE_BLOCKS && (element.closest("pre") || holdsVisiblePre(element))))
+        if (["span", "li", "h1", "h2", "h3", "h4", "h5", "h6", "button"].includes(t) && sizingText().length > 15
+          && !(CODE_BLOCKS && (element.closest("pre") || holdsVisiblePre(element)))) {
           descriptor.isInteractive = true;
+          // One in inline code is words of the line the code is in, as the code is (`isInlineCode`):
+          // a list item's or a cell's line says them now (`aloha-words`, as `isWordsOfControl`).
+          try {
+            const code = element.parentElement && element.parentElement.closest("code");
+            if (code && isInlineCode(code)) descriptor.attributes["aloha-words"] = "1";
+          } catch {}
+        }
       }
       if (!descriptor.bounds) {
         const rect = getBoundingRect(element);
@@ -2325,11 +2765,29 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
       // node that needs the annotation so the agent can target it and read its position.
       const scroll = getScrollDescriptor(element);
       if (scroll) descriptor.scroll = scroll;
-      const lacksText = !(descriptor.comprehensiveText || "").trim().length;
-      const isInteractiveWithoutText = !!descriptor.isInteractive && lacksText;
+      // The read's duplicate checks (the serializer's `textDuplicatesDescendants`) compare, and
+      // a label's length is measured by, the same text: where it differs from the text the read
+      // prints, it goes too (`aloha-plain`), so a card whose paragraph holds inline code is no
+      // copy of the lines under it, and a label inline code made longer is cut where it was.
+      // Not part of the id (`alohaIdFor` never hashes attributes).
+      try {
+        if (sizingText() !== (descriptor.comprehensiveText || "")) descriptor.attributes["aloha-plain"] = sizingText();
+      } catch {}
+      // The text as the page sets it, where its punctuation stands right after a word
+      // (`setAgainst`): what the read prints for the element's text (`aloha-shown`). Every test
+      // that compares or measures the text keeps the text joined part by part. Not for a text
+      // longer than the read prints whole (`SHOWN_TEXT_MAX`).
+      try {
+        const shown = shownComprehensiveTextCache.get(element);
+        if (shown && shown !== (descriptor.comprehensiveText || "") && (descriptor.comprehensiveText || "").length <= SHOWN_TEXT_MAX)
+          descriptor.attributes["aloha-shown"] = shown;
+      } catch {}
+      const isInteractiveWithoutText = !!descriptor.isInteractive && !sizingText().trim().length;
       if (descriptor.isTopElement || isFormElement || isMenuContainer || isMenuItem || isToggleRole || hasCheckedState || isInteractiveWithoutText)
         highlighted = maybeHighlightNode(descriptor, element, parentIframe, inheritedHighlight);
       descriptor.isHighlighted = highlighted;
+      // A highlighted container is sized after the walk (`transparent`).
+      if (highlighted && sizingText() !== (descriptor.comprehensiveText || "")) descriptor.__sizingText = sizingText();
     } else {
       descriptor.isInteractive = false;
       descriptor.isHighlighted = false;
@@ -2562,7 +3020,12 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
     const transparent = new Set();
     for (const id in map) {
       const nodeData = map[id];
-      if (!nodeData || !nodeData.isHighlighted || nodeData.type === 'TEXT_NODE') continue;
+      if (!nodeData) continue;
+      // Its words as they were before inline code and a control's inner words joined its text
+      // (`sizingText`), when they differ: the walk's own note, not part of the node.
+      const sizingText = nodeData.__sizingText !== undefined ? nodeData.__sizingText : (nodeData.comprehensiveText || '');
+      delete nodeData.__sizingText;
+      if (!nodeData.isHighlighted || nodeData.type === 'TEXT_NODE') continue;
       if (CONTROL_TAGS.has(nodeData.tagName || '') || nodeData.isInput || nodeData.isTextarea || nodeData.isSelect || nodeData.isFileInput) continue;
       if (nodeData.isEditableHost) continue;
       const role = String((nodeData.attributes && nodeData.attributes.role) || '').trim().toLowerCase();
@@ -2570,7 +3033,7 @@ nonisolated public func buildAgentDomTreeScript(highlight: Bool, focusInteractiv
       const controls = controlsInside(id, CONTAINER_CONTROLS);
       if (controls >= CONTAINER_CONTROLS && nodeData.tagName === 'tr') transparent.add(id);
       else if (controls >= CONTAINER_CONTROLS) nodeData.isHighlighted = false;
-      else if (controls >= 2 && (nodeData.comprehensiveText || '').length > CONTAINER_TEXT_MIN) transparent.add(id);
+      else if (controls >= 2 && sizingText.length > CONTAINER_TEXT_MIN) transparent.add(id);
     }
 
     // UNDER A CODE BLOCK (`preformatted`) only what prints in its lines or above it stays: a

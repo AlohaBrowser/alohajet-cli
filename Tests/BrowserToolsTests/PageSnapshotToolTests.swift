@@ -167,12 +167,49 @@ struct PageOutlineAdvertisingTests {
         #expect(read.inputSchema?.array("required")?.isEmpty == true)
         #expect(read.description?.contains("one of the two is required") == true)
     }
+}
 
-    @Test func theCLIsOptionsFollowTheEnvironment() {
-        // Only checked when the variable is unset, which is how the suite runs: setting it here
-        // would race every other test that reads the environment.
-        guard getenv("ALOHAJET_PAGE_OUTLINE") == nil else { return }
-        #expect(!pageOutlineEnabledInEnvironment())
-        #expect(AgentWebExtractionOptions.enrichedFromEnvironment() == .enriched)
+/// `ALOHAJET_PAGE_OUTLINE`, read the way the MCP server reads it: page outlines are on unless it
+/// says 0, false, off or no.
+///
+/// Every test here sets the variable, reads it back and restores it with no suspension in
+/// between, on the main actor, like `PageOutlineThresholdEnvironmentTests`: no other test can
+/// read the environment while it is changed.
+@Suite("page outlines from the environment", .serialized)
+@MainActor
+struct PageOutlineEnvironmentTests {
+
+    private let name = "ALOHAJET_PAGE_OUTLINE"
+
+    private func withOutline<T>(_ value: String?, _ body: () -> T) -> T {
+        let saved = getenv(name).map { String(cString: $0) }
+        if let value { setenv(name, value, 1) } else { unsetenv(name) }
+        defer { if let saved { setenv(name, saved, 1) } else { unsetenv(name) } }
+        return body()
+    }
+
+    @Test func outlinesAreOnByDefault() {
+        #expect(withOutline(nil) { pageOutlineEnabledInEnvironment() })
+        for value in ["1", "true", "yes", "on", "ON", " 1 ", "", "anything"] {
+            #expect(withOutline(value) { pageOutlineEnabledInEnvironment() }, "\"\(value)\"")
+        }
+    }
+
+    @Test func zeroFalseOffOrNoTurnsThemOff() {
+        for value in ["0", "false", "off", "no", "FALSE", " Off ", "No\n"] {
+            #expect(!withOutline(value) { pageOutlineEnabledInEnvironment() }, "\"\(value)\"")
+        }
+    }
+
+    /// The MCP server's options are `enriched` with page outlines, unless the variable turns them
+    /// off. `enriched` itself leaves them off: the one-shot commands serve no page_grep or page_read.
+    @Test func theServersOptionsFollowTheEnvironment() {
+        var withOutlines = AgentWebExtractionOptions.enriched
+        withOutlines.pageOutline = true
+        #expect(withOutline(nil) { AgentWebExtractionOptions.enrichedFromEnvironment() } == withOutlines)
+        #expect(withOutline("0") { AgentWebExtractionOptions.enrichedFromEnvironment() } == .enriched)
+        #expect(withOutline("off") { AgentWebExtractionOptions.enrichedFromEnvironment() } == .enriched)
+        #expect(!AgentWebExtractionOptions.enriched.pageOutline)
+        #expect(withOutline(nil) { AgentWebExtractionOptions.enrichedFromEnvironment().codeBlocks })
     }
 }

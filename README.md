@@ -168,7 +168,7 @@ and the one thing this page shortens. Every cut is marked `...`; nothing else is
 | `wait <css> [--timeout-ms <n>]` | `page_wait_for` |
 | `upload <ref> <path>...` | `page_upload` |
 | `quit` | — closes the shared browser |
-| `mcp` | — serves all nine over stdio |
+| `mcp` | — serves all nine over stdio, and `page_grep` and `page_read` |
 
 `--tab <id>` is global, not a flag on `read`: it goes before the verb on any command that
 touches a page — `alohajet --tab <id> click <ref>`. The table names it only where you are
@@ -239,11 +239,18 @@ that browser:
 ```
 
 A live `initialize` answers `serverInfo: {"name": "alohajet", "version": "0.4.4"}`, and
-`tools/list` returns the tools below with `readOnlyHint=true` on exactly two,
-`get_text` and `page_wait_for`. The hint is per tool, not per call, so `manage_tabs` is
-false even though its `list` and `read` actions only observe. `manage_tabs` with
-`include_screenshot: true` returns a second content block of type `image` next to the text;
-the CLI has no equivalent and drops the pixels.
+`tools/list` returns the tools below with `readOnlyHint=true` on exactly four,
+`get_text`, `page_wait_for`, `page_grep` and `page_read`. The hint is per tool, not per
+call, so `manage_tabs` is false even though its `list` and `read` actions only observe.
+`manage_tabs` with `include_screenshot: true` returns a second content block of type
+`image` next to the text; the CLI has no equivalent and drops the pixels.
+
+A page too long to show whole — over 3,000 estimated tokens, or over `ALOHAJET_MAX_OBS_TOKENS`
+when that is lower — comes back from a `manage_tabs` read as an outline of its sections and
+tables and its first lines, and every read keeps a line-numbered snapshot of the page that
+`page_grep` searches and `page_read` reads by range or by section. `ALOHAJET_PAGE_OUTLINE=0`
+returns every page whole and leaves those two tools out of `tools/list`. The CLI's own
+commands always print the whole page.
 
 #### `mcp --endpoint <url>` — the other product behind the same verb
 
@@ -501,6 +508,8 @@ below were read back off a live `tools/list`, so they are the schema, not a para
 | `page_press_keys` | `keys` — e.g. `Enter`, `Escape`, `Control+a` | `keys` |
 | `page_wait_for` | `selector`, `timeout_ms` (default `10000`, clamped to `30000`) | `selector` |
 | `page_upload` | `aloha_id`, `paths` (array of absolute paths, 1+) | `aloha_id`, `paths` |
+| `page_grep` | `pattern`, `regex` (default `false`), `context` (default `2`, 0–10), `max_matches` (default `30`, 1–100) | `pattern` |
+| `page_read` | `from` (≥ 1), `to` (default `from` + 149), `section` (`§3`, `T1` or words from a heading) | either `from` or `section` |
 
 `page_type` and `get_text` are the two batch tools, and the batching is the point: filling
 a five-field form is one call, not five rounds. Both caps are 20. `page_type` takes an
@@ -536,6 +545,8 @@ Every variable the sources actually read, checked with
 | `ALOHAJET_MARKDOWN_URLS` | off | `1` includes each link's `href`: `[Learn more](https://iana.org/domains/example) {aloha-id="719a97a0" a}` |
 | `ALOHAJET_HIGHLIGHTS` | on | `0` skips the in-page click flourish. Cosmetic; the synthetic input event is sent either way. |
 | `ALOHAJET_MAX_OBS_TOKENS` | off | cap one observation's estimated tokens, so a single huge page cannot blow the context |
+| `ALOHAJET_PAGE_OUTLINE` | on | `alohajet mcp` only. `0`, `false`, `off` or `no` returns every page whole and leaves `page_grep` and `page_read` out of `tools/list`; on, a page too long to show whole comes back as an outline those two tools read from. |
+| `ALOHAJET_PAGE_OUTLINE_MIN_TOKENS` | `3000` | the estimated tokens over which a page comes back as an outline (or `ALOHAJET_MAX_OBS_TOKENS`, when lower) |
 | `ALOHAJET_COMPACT_TOOLS` | off | tighter default caps, for a small model |
 | `ALOHAJET_CHROME_USER_AGENT` | Chrome's own | override the user agent of a browser alohajet launches. See the HeadlessChrome limitation below. |
 | `ALOHAJET_CHROME_PROXY` | none | `[scheme://]host:port` passed to a launched browser as `--proxy-server`. Credentials in the value are refused: the proxy must admit by source address. |
@@ -567,9 +578,10 @@ alohajet has nothing for it. This is the trade that buys stable refs — a trade
 win.
 
 **No extraction verb.** There is no `web_extract`, no readability pass, no site-JSON
-extractor, no "give me the article". `nativeAgentToolNames` in
-`Sources/BrowserTools/Tools/Tools.swift` is exactly the tools above and none of them is an
-extractor. What you get is the rendered DOM serialized to markdown.
+extractor, no "give me the article". `nativeAgentToolNames` and `pageOutlineToolNames` in
+`Sources/BrowserTools/Tools/Tools.swift` are exactly the tools above, and none of them is an
+extractor: `page_grep` and `page_read` search and read the page as it was already serialized.
+What you get is the rendered DOM serialized to markdown.
 
 **Whole capability areas are simply absent.** No performance traces or Lighthouse audits.
 No console messages. No network-request inspection a model can query. No heap snapshots. No

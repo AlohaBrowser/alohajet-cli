@@ -34,7 +34,7 @@ public func getNativeAgentTools() -> [ExecutorTool] {
     ]
 }
 
-// MARK: - Page outline tools (experiment)
+// MARK: - Page outline tools
 
 /// The two tools that read a page's line-numbered snapshot: `page_grep` finds lines, `page_read`
 /// reads a range or a section. They exist for `AgentWebExtractionOptions.pageOutline`, which
@@ -54,13 +54,14 @@ public func getNativeAgentTools(includePageOutline: Bool) -> [ExecutorTool] {
     return getNativeAgentTools() + [PageGrepExecutorTool(), PageReadExecutorTool()]
 }
 
-/// `ALOHAJET_PAGE_OUTLINE`: 1, true, yes or on (any case) turns page outlines on for this
-/// package's own front ends -- the CLI and the MCP server -- the way a host sets
-/// `AgentWebExtractionOptions.pageOutline` from its own flags. Read with `getenv` at call time.
+/// Whether this package's MCP server shows a big page as an outline and serves page_grep and
+/// page_read, the way a host sets `AgentWebExtractionOptions.pageOutline` from its own flags: on
+/// unless `ALOHAJET_PAGE_OUTLINE` is 0, false, off or no (any case). Any other value, or none,
+/// leaves it on. Read with `getenv` at call time.
 public func pageOutlineEnabledInEnvironment() -> Bool {
-    guard let raw = getenv("ALOHAJET_PAGE_OUTLINE") else { return false }
+    guard let raw = getenv("ALOHAJET_PAGE_OUTLINE") else { return true }
     switch String(cString: raw).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-    case "1", "true", "yes", "on": return true
-    default: return false
+    case "0", "false", "off", "no": return false
+    default: return true
     }
 }

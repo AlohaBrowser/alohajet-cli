@@ -39,8 +39,10 @@ public nonisolated struct AgentWebExtractionOptions: Sendable, Equatable {
     /// WHY AN OUTLINE. A page over a few thousand tokens rides in the context for every remaining
     /// round, and on a big table or a long document most of it is never looked at again. An
     /// outline says where things are, and the two snapshot tools fetch only the part the task
-    /// needs — the way a coding agent reads a large source file. An experiment: baseline OFF, so
-    /// the OFF path is byte-identical, and `.enriched` does not turn it on; a host sets it.
+    /// needs — the way a coding agent reads a large source file. Baseline OFF, so the OFF path is
+    /// byte-identical, and `.enriched` does not turn it on: a host that serves `page_grep` and
+    /// `page_read` sets it. This package's MCP server has it on unless `ALOHAJET_PAGE_OUTLINE`
+    /// is 0, false, off or no.
     public var pageOutline: Bool
     /// Read each `<pre>` as one fenced code block, its lines as the page shows them and each
     /// control in it in its place in the line (``DomSerializeOptions/codeBlocks``).

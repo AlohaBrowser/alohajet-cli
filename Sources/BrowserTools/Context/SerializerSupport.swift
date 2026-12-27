@@ -35,24 +35,13 @@ public func formatCompactTokenCount(_ value: Int) -> String {
 
 // MARK: - String utilities
 
+/// A text as Swift's own string. A Swift string holds no lone surrogate (its scalars are never
+/// one), so one is the text as it is; a string Foundation bridged reads each lone surrogate as
+/// U+FFFD, as reading its scalars did.
 public func stripLoneSurrogates(_ raw: String?) -> String {
-    guard let raw, !raw.isEmpty else { return "" }
-    let highSurrogates: ClosedRange<UInt32> = 0xD800...0xDBFF
-    let lowSurrogates: ClosedRange<UInt32> = 0xDC00...0xDFFF
-    let scalars = Array(raw.unicodeScalars)
-    var result = String.UnicodeScalarView()
-    for (index, scalar) in scalars.enumerated() {
-        let paired: Bool
-        if highSurrogates.contains(scalar.value) {
-            paired = scalars.indices.contains(index + 1) && lowSurrogates.contains(scalars[index + 1].value)
-        } else if lowSurrogates.contains(scalar.value) {
-            paired = scalars.indices.contains(index - 1) && highSurrogates.contains(scalars[index - 1].value)
-        } else {
-            paired = true
-        }
-        if paired { result.append(scalar) }
-    }
-    return String(result)
+    guard var raw, !raw.isEmpty else { return "" }
+    raw.makeContiguousUTF8()
+    return raw
 }
 
 public func escapeRegExp(_ raw: String) -> String {

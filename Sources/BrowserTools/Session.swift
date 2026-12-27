@@ -42,11 +42,11 @@ public extension AgentWebExtractionOptions {
         batchHints: true,
         codeBlocks: true)
 
-    /// ``enriched``, with `pageOutline` taken from `ALOHAJET_PAGE_OUTLINE`
+    /// ``enriched``, with page outlines on unless `ALOHAJET_PAGE_OUTLINE` turns them off
     /// (``pageOutlineEnabledInEnvironment()``): what this package's MCP server runs with. Not its
     /// one-shot commands: an outline points to page_grep and page_read, which only a long-lived
-    /// host serves. `enriched` itself leaves page outlines off -- they are an experiment, and a
-    /// library consumer opts in by setting the field.
+    /// host serves. `enriched` itself leaves page outlines off for the same reason: a library
+    /// consumer turns them on by setting the field when it serves those two tools.
     static func enrichedFromEnvironment() -> AgentWebExtractionOptions {
         var options = AgentWebExtractionOptions.enriched
         options.pageOutline = pageOutlineEnabledInEnvironment()

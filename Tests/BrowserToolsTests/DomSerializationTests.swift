@@ -35,6 +35,30 @@ private func node(
         #expect(normalizeWhitespace(nil) == "")
     }
 
+    /// The one pass reads as the regular expression `\s+` did, then the trim of
+    /// `.whitespacesAndNewlines`: every white space scalar, alone, in a run, at either end, beside a
+    /// zero-width space (which only the trim takes) or a combining mark, and a text Foundation
+    /// bridged with a lone surrogate.
+    @Test func normalizeWhitespaceReadsAsTheRegularExpressionDid() {
+        func asBefore(_ raw: String) -> String {
+            let collapsed = raw.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return String(String.UnicodeScalarView(collapsed.unicodeScalars))
+        }
+        let spaces: [UInt32] = [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680] + Array(0x2000...0x200A)
+            + [0x2028, 0x2029, 0x202F, 0x205F, 0x3000]
+        let others: [UInt32] = [0x200B, 0x200C, 0x180E, 0x2060, 0xFEFF, 0x1681, 0x205E, 0x3001, 0x301, 0xE2, 0x80, 0x1F600]
+        for value in spaces + others {
+            let c = String(Character(Unicode.Scalar(value)!))
+            for text in [c, "a" + c + "b", " " + c + " x", c + c + "y" + c, "\u{200B}" + c + " z", "z " + c + "\u{200B}", "a \u{301}" + c] {
+                let now = normalizeWhitespace(text)
+                #expect(Array(now.unicodeScalars) == Array(asBefore(text).unicodeScalars), "\(text.debugDescription) read \(now.debugDescription)")
+            }
+        }
+        let bridged = NSString(characters: [0x20, 0xD83D, 0x61, 0x20, 0x20, 0x62], length: 6) as String
+        #expect(Array(normalizeWhitespace(bridged).unicodeScalars) == Array(asBefore(bridged).unicodeScalars))
+    }
+
     @Test func truncateTextShortPassesThrough() {
         #expect(truncateText("hello", 3000) == "hello")
         #expect(truncateText(nil) == "")

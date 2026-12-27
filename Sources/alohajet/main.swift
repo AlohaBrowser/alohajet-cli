@@ -165,7 +165,8 @@ let commandHelp: [String: String] = [
         """,
     "mcp": """
         alohajet mcp [--endpoint <url>]
-          Serve the nine browser tools as an MCP server on stdio. The browser
+          Serve the nine browser tools as an MCP server on stdio, with page_grep
+          and page_read unless ALOHAJET_PAGE_OUTLINE is 0/false/off/no. The browser
           options pick the browser, which starts on the first tool call.
           With --endpoint, serve nothing: relay stdio to the MCP server of a running
           Aloha browser at <url>/mcp, for clients that can only run a command, such

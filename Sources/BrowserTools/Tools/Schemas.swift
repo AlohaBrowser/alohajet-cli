@@ -291,8 +291,8 @@ private let nativeToolSchemaTable: [String: NativeToolSchema] = Dictionary(
 
 // THE SNAPSHOT TOOLS describe themselves in terms of what the model has in hand: a page that came
 // back as an outline, with §N sections and TN tables, and ids it can act on. Their own table, so
-// that every derivation of the nine above -- the wire surface, the generated docs, `tools/list`
-// with the option off -- is untouched by them.
+// that every derivation of the nine above -- the wire surface, `tools/list` with the option off
+// -- is untouched by them. The generated tool reference lists them after the nine.
 
 private let pageGrepDescription =
     "Find lines on the page in use, the way grep finds them in a file. Searches the line-numbered snapshot of the page "
@@ -430,8 +430,8 @@ public let nativeAgentToolReadOnlyHints: [String: Bool] = [
     "page_press_keys": false,
     "page_wait_for": true,
     "page_upload": false,
-    // The snapshot tools only read. Listed here for whoever advertises them; with page outlines
-    // off nothing does, and nothing reads these two entries.
+    // The snapshot tools only read. Listed here for whoever advertises them: the MCP server with
+    // page outlines on, and the generated tool reference.
     "page_grep": true,
     "page_read": true
 ]

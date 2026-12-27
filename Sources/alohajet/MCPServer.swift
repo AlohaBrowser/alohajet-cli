@@ -142,8 +142,8 @@ enum MCPServer {
     /// is re-authored here. Its `inputSchema` is already JSON Schema in `JSValue` form, so
     /// the adapter this was budgeted for turned out to be the identity function.
     ///
-    /// The two snapshot tools join the nine only with `ALOHAJET_PAGE_OUTLINE` on -- the same
-    /// switch that makes a read return an outline that names them.
+    /// The two snapshot tools follow the nine unless `ALOHAJET_PAGE_OUTLINE` turns page outlines
+    /// off -- the same switch that makes a read return an outline that names them.
     static func toolDescriptors() -> [JSValue] {
         getNativeAgentToolSchemas(includePageOutline: pageOutlineEnabledInEnvironment()).map { schema in
             var members: [(String, JSValue)] = [("name", .string(schema.name))]
