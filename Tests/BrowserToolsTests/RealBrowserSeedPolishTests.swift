@@ -47,6 +47,25 @@ private let answerPageHTML = """
 </body></html>
 """
 
+/// A Sort button whose menu opens on top of it, and a button a small panel covers from the start (a
+/// panel with a text field, which the overlay hider leaves alone) and which reacts to the stray click.
+private let coveredButtonHTML = """
+<!doctype html>
+<html><head><title>Cover Fixture</title></head>
+<body>
+  <h1>Reviews</h1>
+  <div style="position:relative;height:120px">
+    <button type="button" style="width:120px;height:30px" onclick="document.getElementById('menu').style.display = 'block'">Sort</button>
+    <div id="menu" style="display:none;position:absolute;left:0;top:0;width:200px;height:100px;background:#fff"><p>Highest rating</p><p>Lowest rating</p></div>
+  </div>
+  <div style="position:relative;height:120px">
+    <button type="button" style="width:120px;height:30px">Under</button>
+    <div style="position:absolute;left:0;top:0;width:200px;height:100px;background:#eee" onclick="document.getElementById('said').textContent = 'panel clicked'"><p style="margin-top:40px">Panel</p><input aria-label="Note"></div>
+  </div>
+  <p id="said">nothing yet</p>
+</body></html>
+"""
+
 /// demoqa's text box: Submit writes the submission into `#output` below the form; a second button
 /// rewrites text that is already there; a third does nothing at all.
 private let clickEffectHTML = """
@@ -195,6 +214,33 @@ struct RealBrowserSeedPolishTests {
             let idle = await session.run("page_click", arguments: ["aloha_id": inert])
             #expect(idle.output.contains("That click did NOTHING observable"), "\(idle.output)")
             #expect(!idle.output.contains("new text is showing"), "\(idle.output)")
+        }
+    }
+
+    /// Google Maps' review Sort (OM2W 0e42c3a7): the menu a click opens lies over the button that
+    /// opened it. The receipt says the click reached the button; it said the click had missed and to
+    /// close the menu. A button that something covered BEFORE the click still says so.
+    @Test func aMenuThatOpensOverItsButtonIsNotACover() async throws {
+        try #require(seedBrowserIsAvailable)
+        let server = LocalPageServer(html: coveredButtonHTML)
+        try server.start()
+        defer { server.stop() }
+
+        try await withHeadlessBrowser { session in
+            let opened = await session.run("manage_tabs", arguments: ["action": "open", "url": server.url])
+            #expect(opened.isError != true, "open failed: \(opened.output)")
+            let sort = try #require(elementId(forLabel: "[Sort]", kind: "button", in: opened.output), "\(opened.output)")
+            let under = try #require(elementId(forLabel: "[Under]", kind: "button", in: opened.output), "\(opened.output)")
+
+            let menu = await session.run("page_click", arguments: ["aloha_id": sort])
+            #expect(menu.isError != true, "\(menu.output)")
+            #expect(menu.output.contains("The click reached that element, and <div"), "\(menu.output)")
+            #expect(!menu.output.contains("NOT that element"), "\(menu.output)")
+            #expect(menu.output.contains("Lowest rating"), "\(menu.output)")
+
+            let missed = await session.run("page_click", arguments: ["aloha_id": under])
+            #expect(missed.output.contains("which is NOT that element and is covering it"), "\(missed.output)")
+            #expect(!missed.output.contains("The click reached that element"), "\(missed.output)")
         }
     }
 

@@ -104,6 +104,13 @@ struct ClickReceiptProbesTests {
         let effect = await shown.clickEffects()
         #expect(effect == ClickEffect(changed: true, appeared: "Name:Jane Doe | Email:jane.doe@example.com"))
         #expect(effect?.note == #" The click changed this page without navigating: new text is showing -- "Name:Jane Doe | Email:jane.doe@example.com"."#)
+        // Who took the press travels with it; an answer without it is "nobody saw", not "missed".
+        #expect(effect?.landedOnTarget == nil)
+        for (raw, landed) in [("true", true), ("false", false), ("null", nil)] as [(String, Bool?)] {
+            let bridge = AgentBrowserBridge(backend: ProbeBackend(
+                marker: "/* receipt: click effect */", answer: .string(#"{"changed":true,"text":"","landed":\#(raw)}"#)))
+            #expect(await bridge.clickEffects()?.landedOnTarget == landed)
+        }
         // Restyled or removed, nothing new to quote: changed, but no sentence.
         let styled = AgentBrowserBridge(backend: ProbeBackend(marker: "/* receipt: click effect */", answer: .string(#"{"changed":true,"text":""}"#)))
         let restyle = await styled.clickEffects()

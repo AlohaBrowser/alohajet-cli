@@ -165,7 +165,8 @@ import ToolABI
                 if let changed = ControlStateChange.note(from: stateBefore, to: stateAfter) {
                     receipt.output += changed
                 } else if let why = await bridge.clickObstructionNote(
-                    alohaId: alohaId, pageChanged: effect.map(\.changed) ?? structureMoved) {
+                    alohaId: alohaId, pageChanged: effect.map(\.changed) ?? structureMoved,
+                    landedOnTarget: effect?.landedOnTarget) {
                     receipt.output += why
                 } else if let shown = effect?.note {
                     receipt.output += shown

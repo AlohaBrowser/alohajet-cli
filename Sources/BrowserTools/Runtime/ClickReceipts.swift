@@ -36,7 +36,15 @@ extension AgentBrowserBridge {
     /// or the page's structure moved), so "That click did NOTHING observable" would be false and
     /// is not said. The covering-element and refused-form findings are about the page as it is
     /// now and are still reported.
-    func clickObstructionNote(alohaId: String, pageChanged: Bool = false) async -> String? {
+    ///
+    /// `landedOnTarget`: which element the mouse press really reached, recorded at the press
+    /// (``ClickEffect/landedOnTarget``). This probe looks AFTER the click, when a menu or a dialog the
+    /// click itself opened already lies over the control, and it told the agent the click had missed
+    /// and to close that menu and click again: 315 of 416 such notes in four OM2W half-runs (llmdex
+    /// 52346449325, 52346477189, 52482988043, 52483015629) stood beside "page changed". On Google
+    /// Maps the agent opened the review Sort menu five times and chose nothing from it. So "covering"
+    /// is said only when the press did not reach the control, or when nobody saw the press.
+    func clickObstructionNote(alohaId: String, pageChanged: Bool = false, landedOnTarget: Bool? = nil) async -> String? {
         let escaped = alohaId.replacingOccurrences(of: "\"", with: "\\\"")
         let script = """
         (function() {
@@ -49,7 +57,12 @@ extension AgentBrowserBridge {
             var note = "";
             if (!hitSelf && top) {
               var other = top.getAttribute && top.getAttribute('aloha-id');
-              note += " The click was delivered to <" + top.tagName.toLowerCase()
+              if (\(landedOnTarget == true ? "true" : "false")) {
+                note += " The click reached that element, and <" + top.tagName.toLowerCase()
+                     + (other ? " aloha-id=\\"" + other + "\\"" : "")
+                     + "> lies over it now: if a menu or a dialog opened, that is this click's result."
+                     + " Use what it offers; do not close it to click again.";
+              } else note += " The click was delivered to <" + top.tagName.toLowerCase()
                    + (other ? " aloha-id=\\"" + other + "\\"" : "")
                    + ">, which is NOT that element and is covering it — close whatever is open over it"
                    + " (an expanded dropdown, a dialog) and click again.";
@@ -756,6 +769,10 @@ struct ClickEffect: Equatable, Sendable {
     /// ``ClickEffectProbe/maxQuoted`` characters; nil when only styling or removals changed. Quoted
     /// to the agent: it is what the page said back.
     let appeared: String?
+    /// True when the mouse press reached the control clicked (it, something inside it, or an element
+    /// around it), false when another element took it, nil when no press was seen: the control was not
+    /// found, or a frame took the press.
+    var landedOnTarget: Bool? = nil
 
     /// The sentence the click receipt carries when text appeared and nothing else explained the
     /// click; nil when nothing appeared.
@@ -851,18 +868,28 @@ enum ClickEffectProbe {
         (function (id) { /* receipt: click effect watch */
           try {
             var prev = window.__alohaClickWatch;
+            if (prev && prev.press) window.removeEventListener('mousedown', prev.press, true);
             if (prev && prev.obs) { try { prev.obs.disconnect(); } catch (e) {} try { clearTimeout(prev.timer); } catch (e) {} }
             window.__alohaClickWatch = null;
             if (typeof MutationObserver !== 'function' || !document.documentElement) return 'n';
             var el = null, tagged = document.querySelectorAll('[aloha-id]');
             for (var k = 0; k < tagged.length; k++) if (tagged[k].getAttribute('aloha-id') === id) { el = tagged[k]; break; }
-            var w = { el: el, recs: [], obs: null, timer: null, began: Date.now() };
+            var w = { el: el, recs: [], obs: null, timer: null, began: Date.now(), landed: null };
+            // WHO TOOK THE PRESS, asked at the press: afterwards whatever the click opened is on top.
+            // The first trusted press only. The listener goes with the watch.
+            w.press = function (ev) {
+              if (!ev || !ev.isTrusted || w.landed !== null || !el) return;
+              var t = ev.composedPath ? ev.composedPath()[0] : ev.target;
+              if (t && t.nodeType !== 1) t = t.parentElement;
+              if (t) w.landed = t === el || el.contains(t) || t.contains(el);
+            };
+            window.addEventListener('mousedown', w.press, true);
             w.obs = new MutationObserver(function (list) {
               for (var i = 0; i < list.length && w.recs.length < \#(maxRecords); i++) w.recs.push(list[i]);
             });
             w.obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true,
               characterDataOldValue: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'open', 'aria-hidden'] });
-            w.timer = setTimeout(function () { try { w.obs.disconnect(); } catch (e) {} }, 30000);
+            w.timer = setTimeout(function () { window.removeEventListener('mousedown', w.press, true); try { w.obs.disconnect(); } catch (e) {} }, 30000);
             window.__alohaClickWatch = w;
             return 'y';
           } catch (e) { return ''; }
@@ -876,6 +903,7 @@ enum ClickEffectProbe {
         var w = window.__alohaClickWatch;
         if (!w || !w.obs) return '';
         window.__alohaClickWatch = null;
+        if (w.press) window.removeEventListener('mousedown', w.press, true);
         var recs = w.recs;
         try { recs = recs.concat(w.obs.takeRecords ? w.obs.takeRecords() : []); } catch (e) {}
         try { w.obs.disconnect(); } catch (e) {}
@@ -942,7 +970,7 @@ enum ClickEffectProbe {
         }
         var text = quoted.join(' | ');
         if (text.length > \#(maxQuoted)) text = text.slice(0, \#(maxQuoted) - 1) + '…';
-        return JSON.stringify({ changed: changed, text: text });
+        return JSON.stringify({ changed: changed, text: text, landed: w.landed === undefined ? null : w.landed });
       } catch (e) { return ''; }
     })()
     """#
@@ -950,6 +978,7 @@ enum ClickEffectProbe {
     static func parse(_ json: String) -> ClickEffect? {
         guard let value = JSValue.parse(json), case .object = value, let changed = value.bool("changed") else { return nil }
         let text = (value.string("text") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return ClickEffect(changed: changed || !text.isEmpty, appeared: text.isEmpty ? nil : text)
+        return ClickEffect(changed: changed || !text.isEmpty, appeared: text.isEmpty ? nil : text,
+                           landedOnTarget: value.bool("landed"))
     }
 }
