@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `manage_tabs open` and `read`, and `page_grep` and `page_read` when they read the page again,
+  of a page that navigates while it is read (its own redirect, or the browser reloading the tab
+  right after it loaded) wait for the tab to settle and read it once more, instead of returning
+  no page, only `(Interactive markdown empty: … "Inspected target navigated or closed")`. The
+  address the tab landed on passes the read gate first: a local file, another non-web address
+  or a blank tab is not read, and the result says why. A read that fails for another reason, or
+  races twice, returns as before.
 - Words a page read used to drop now print once, in their place: inline `<code>` in a table
   cell, a list item, a field's label, a heading, a term and a caption; the inner words of a
   link or a button (`<a>Read <b>more</b> here</a>`, `<a>the <code>fetch</code> API</a>`); the

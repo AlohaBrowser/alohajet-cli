@@ -77,9 +77,25 @@ func currentPageSnapshot(
 
     let serializeOptions = stored?.serializeOptions
         ?? (context.services?.webExtractionOptions ?? .baseline).domSerializeOptions(includeUrls: includeUrlsInMarkdownEnabled())
-    let read: ToolABI.InteractMarkdownResult
+    let readPage: () async throws -> ToolABI.InteractMarkdownResult = {
+        try await agentDOM.getInteractMarkdown(false, false, serializeOptions: serializeOptions, signal: context.signal)
+    }
+    var read: ToolABI.InteractMarkdownResult
     do {
-        read = try await agentDOM.getInteractMarkdown(false, false, serializeOptions: serializeOptions, signal: context.signal)
+        read = try await readPage()
+        // A page that navigated during the read is read again, once, on the document it landed
+        // on, if the read gate lets that address through -- as `manage_tabs read` does.
+        switch try await readSettlingNavigationRace(
+            read, tab, context.services?.tabsService?.window?.tabs, context.signal, readAgain: readPage) {
+        case .firstRead:
+            break
+        case let .readAgain(landed):
+            read = landed
+        case let .refused(reason):
+            return .failure(RawToolResult(output: reason, isError: true))
+        case .stopped:
+            return .failure(RawToolResult(output: executionStoppedError, isError: true))
+        }
     } catch {
         if context.signal.aborted || isAbortLikeError(error) { throw error }
         return .failure(RawToolResult(output: "\(toolName) failed: the page could not be read: \(error)", isError: true))

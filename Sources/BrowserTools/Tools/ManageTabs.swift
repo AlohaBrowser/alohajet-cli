@@ -222,6 +222,53 @@ func ensureTabAwake(_ tab: TabHandle, _ signal: AbortSignal?) async -> TabToolRe
     return TabToolResult(output: wakeResult.message ?? "", isError: true)
 }
 
+/// Whether a page read came back without the page because the page navigated while it ran
+/// (``isBenignNavigationRaceMessage(_:)``). A DOM read that failed for any other reason is not.
+func readLostToNavigation(_ result: ToolABI.InteractMarkdownResult) -> Bool {
+    result.diagnostics.domError.map(isBenignNavigationRaceMessage) ?? false
+}
+
+/// What ``readSettlingNavigationRace(_:_:_:_:readAgain:)`` leaves the caller with.
+enum NavigationRaceRead {
+    /// The first read stands: it did not race, or the tab did not settle after it.
+    case firstRead
+    /// The page the navigation landed on, read once more.
+    case readAgain(ToolABI.InteractMarkdownResult)
+    /// The navigation landed on an address the read gate refuses (a local file, any other
+    /// non-web scheme, a blank tab): the gate's reason, and no read of that page.
+    case refused(reason: String)
+    /// The turn was stopped while the tab settled or was read again.
+    case stopped
+}
+
+/// A PAGE THAT NAVIGATED DURING ITS READ is read again, once, after the tab settles on its new
+/// document. The load wait before `first` saw the page it was asked for; a navigation that starts
+/// after it -- the page's own redirect, or the browser reloading the tab right after its first
+/// load -- fails the read with the error the page tools already treat as a navigation race, and
+/// `first` holds no page at all, only that error.
+///
+/// The settle is the wake that gated the first read, then the listing, so the tab's address is
+/// the one it shows now. The read gate runs again on that address before `readAgain`: the gate
+/// that ran before the first read judged the page that is gone, and the page tools never read a
+/// tab the gate refuses. A tab that does not settle keeps the first read, and a second read that
+/// races too is returned as it is, error and all: one more read, never a chase. A read that did
+/// not race costs nothing here: the check looks at its diagnostics.
+func readSettlingNavigationRace(
+    _ first: ToolABI.InteractMarkdownResult, _ tab: TabHandle, _ tabs: TabsModel?, _ signal: AbortSignal?,
+    readAgain: () async throws -> ToolABI.InteractMarkdownResult
+) async rethrows -> NavigationRaceRead {
+    guard readLostToNavigation(first) else { return .firstRead }
+    guard await ensureTabAwake(tab, signal) == nil else {
+        return signal?.aborted == true ? .stopped : .firstRead
+    }
+    if let live = tabs as? BrowserTabSyncing { await live.syncTabsWithBrowser() }
+    if signal?.aborted == true { return .stopped }
+    if case let .rejected(reason) = validateTabUrl(TabUrlInput(url: tab.url)) { return .refused(reason: reason) }
+    let second = try await readAgain()
+    if signal?.aborted == true { return .stopped }
+    return .readAgain(second)
+}
+
 func tabIsInteractiveWeb(_ tab: TabHandle) -> Bool {
     isInteractiveWebTab(InteractiveTabDescriptor(tabType: tab.tabType, hasAgentDom: tab.agentDOM != nil))
 }
@@ -314,6 +361,21 @@ private func readPageBody(_ tab: TabHandle, _ tabsWindow: TabsWindow, _ ctx: Man
 
             var interactResult = try await readPage()
             if let abortedAfterDom = abortedResultOrNull(ctx.abortSignal?.aborted == true) { return abortedAfterDom }
+
+            // A page that navigated during the read is read again, once, on the document the
+            // navigation landed on, if the read gate lets that address through; the row and the
+            // address returned name that page (see `readSettlingNavigationRace`).
+            switch try await readSettlingNavigationRace(interactResult, tab, tabsModel, ctx.abortSignal, readAgain: readPage) {
+            case .firstRead:
+                break
+            case let .readAgain(landed):
+                interactResult = landed
+                url = tab.url
+            case let .refused(reason):
+                return TabToolResult(output: reason, isError: true)
+            case .stopped:
+                return TabToolResult(output: executionStoppedError, isError: true)
+            }
 
             // A CAPTCHA the host cleared after the read leaves this result describing a
             // page that is no longer there, so the remediated page is read AGAIN — once,
@@ -518,6 +580,11 @@ func manageTabsOpen(_ url: String, _ tabsWindow: TabsWindow, _ ctx: ManageTabsAc
     if !opened.isError, let body = opened.output,
        !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         outputLines.append(body)
+    } else if opened.isError, case let .rejected(reason) = validateTabUrl(TabUrlInput(url: newTab.url)),
+              opened.output == reason {
+        // The page navigated while it was read, to an address the read gate refuses: the gate's
+        // reason says why no page follows, as a read of this tab says it.
+        outputLines.append(reason)
     }
 
     return TabToolResult(

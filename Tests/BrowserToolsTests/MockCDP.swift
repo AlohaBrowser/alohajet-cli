@@ -119,6 +119,13 @@ final class MockCDP {
     /// which `AgentDOMService.getDOM` treats as zero DOM nodes (no error).
     var domTreeReply: [JSValue]?
 
+    /// Remaining DOM-walker evaluates that fail the way a page that navigates while the walker
+    /// runs fails them: `-32000 "Inspected target navigated or closed"`, which both Chromium and
+    /// the Aloha browser's CDP server send. `onDomTreeNavigationRace` runs as each one fails, so
+    /// a test can move the fake page to the document the navigation lands on.
+    var domTreeNavigationRaces = 0
+    var onDomTreeNavigationRace: (@MainActor () -> Void)?
+
     /// Scripted replies for RAW (non-`buildAgentCodeRunnerScript`-wrapped)
     /// `window.__aloha.<verb>(...)` evaluate calls — the transport
     /// `AgentBrowserBridge.selectOptionById` / `.getTextById` / `.waitForSelector`
@@ -326,6 +333,20 @@ final class MockCDP {
             let response = JSValue.object([
                 ("id", .number(Double(id))),
                 ("error", .object([("code", .number(Double(code))), ("message", .string(text))]))
+            ])
+            return [response.stringify()]
+        }
+
+        if method == "Runtime.evaluate", domTreeNavigationRaces > 0,
+           scriptContains(params["expression"]?.stringValue ?? "", "collectDomTree(") {
+            domTreeNavigationRaces -= 1
+            onDomTreeNavigationRace?()
+            let response = JSValue.object([
+                ("id", .number(Double(id))),
+                ("error", .object([
+                    ("code", .number(-32000)),
+                    ("message", .string("Inspected target navigated or closed"))
+                ]))
             ])
             return [response.stringify()]
         }

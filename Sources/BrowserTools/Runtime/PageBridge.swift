@@ -172,6 +172,23 @@ public func stripDataUrlPrefix(_ value: String) -> String {
     return String(value[value.index(after: commaIndex)...])
 }
 
+// MARK: - Navigation race
+
+/// Whether an evaluate error's message says the page navigated, or swapped its document,
+/// while the evaluate was in flight: Chromium's `-32000 "Inspected target navigated or
+/// closed"`, which the Aloha browser's CDP server sends too, or "Execution context was
+/// destroyed". A lost connection, a closed browser or a crashed target is not one.
+func isBenignNavigationRaceMessage(_ message: String) -> Bool {
+    let message = message.lowercased()
+    let fatal = [
+        "websocket", "connection closed", "browser has been closed",
+        "browser closed", "no browser", "disconnected", "has crashed", "target crashed",
+    ]
+    if fatal.contains(where: { message.contains($0) }) { return false }
+    return message.contains("navigated or closed")
+        || message.contains("context was destroyed")
+}
+
 // MARK: - Action collector
 
 public struct BridgeAction: Sendable {
@@ -621,16 +638,7 @@ public final class AgentBrowserBridge {
     /// A genuine transport/target loss (socket closed, browser gone, crash) is NOT
     /// benign and stays a hard error.
     func isBenignNavigationRace(_ error: Error) -> Bool {
-        let message = errorMessage(error).lowercased()
-        let fatal = [
-            "websocket", "connection closed", "browser has been closed",
-            "browser closed", "no browser", "disconnected", "has crashed", "target crashed",
-        ]
-        if fatal.contains(where: { message.contains($0) }) { return false }
-        return message.contains("inspected target navigated or closed")
-            || message.contains("execution context was destroyed")
-            || message.contains("navigated or closed")
-            || message.contains("context was destroyed")
+        isBenignNavigationRaceMessage(errorMessage(error))
     }
 
     /// The page's current URL, straight from the backend's navigation seam (no JS evaluate).
