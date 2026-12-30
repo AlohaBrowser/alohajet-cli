@@ -12,6 +12,9 @@ Every tool acts on **the tab in use** — the one `manage_tabs open` or `manage_
 last selected. Elements are addressed by `aloha-id`, the stable ref a `manage_tabs read`
 prints next to each actionable element; see [Stable element refs](../README.md#stable-element-refs).
 
+`page_grep` and `page_read` come with page outlines: the MCP server lists them unless
+`ALOHAJET_PAGE_OUTLINE` is `0`, `false`, `off` or `no`.
+
 | tool | reads or writes |
 | --- | --- |
 | [`manage_tabs`](#manage_tabs) | drives the page |
@@ -23,6 +26,8 @@ prints next to each actionable element; see [Stable element refs](../README.md#s
 | [`page_press_keys`](#page_press_keys) | drives the page |
 | [`page_wait_for`](#page_wait_for) | read-only |
 | [`page_upload`](#page_upload) | drives the page |
+| [`page_grep`](#page_grep) | read-only |
+| [`page_read`](#page_read) | read-only |
 
 ---
 
@@ -164,3 +169,32 @@ Attach files to a file input on the active tab by its aloha-id. This is how you 
 | --- | --- | --- | --- |
 | `aloha_id` | `string` | yes | The aloha-id of the [uploadable] file input, or of the element holding it. |
 | `paths` | `array` of `string` | yes | Absolute paths of the files to attach, in order. They are read from this machine, not from the page. min 1 item(s) |
+
+---
+
+## page_grep
+
+`readOnlyHint: true` · `destructiveHint: false` · `openWorldHint: true`
+
+Find lines on the page in use, the way grep finds them in a file. Searches the line-numbered snapshot of the page that the last manage_tabs read or open, or page action, returned (a big page comes back as an outline of that snapshot), and returns each matching line with its line number, the lines around it, the section it is in and, inside a table, the table's header row. If the page has changed since, a fresh snapshot is taken first and the result says so. Ids in the lines work with page_click, page_type, page_select and get_text. Use it to find a row, a button or a fact on a long page instead of reading the whole page again.
+
+| parameter | type | required | notes |
+| --- | --- | --- | --- |
+| `pattern` | `string` | yes | What to find. By default plain text, matched anywhere in a line, ignoring case. With regex true, a regular expression matched against each line, ignoring case. |
+| `regex` | `boolean` | no | Treat pattern as a regular expression (for example "price\|cost" or "^#"). Default false: plain text. default `false` |
+| `context` | `integer` | no | Lines to show before and after each match. default `2`, min 0, max 10 |
+| `max_matches` | `integer` | no | The most matches to show; the rest are counted, not shown. default `30`, min 1, max 100 |
+
+---
+
+## page_read
+
+`readOnlyHint: true` · `destructiveHint: false` · `openWorldHint: true`
+
+Read part of the page in use from the same line-numbered snapshot page_grep searches: a range of lines, or one section or table whole. Pass from (with an optional to), or section; one of the two is required. A long page comes back from manage_tabs as an outline listing its sections as §N and its tables as TN, with their line ranges; those are what section takes. Returns at most 150 lines per call and says where to continue. If the page has changed since, a fresh snapshot is taken first and the result says so.
+
+| parameter | type | required | notes |
+| --- | --- | --- | --- |
+| `from` | `integer` | no | The first line to read, counting from 1. Either from or section is required. min 1 |
+| `to` | `integer` | no | The last line to read, inclusive. Default: from + 149. min 1 |
+| `section` | `string` | no | A section or table to read whole: "§3" or "T1" as the outline lists them, or words from a heading (ignoring case; the first heading containing them). Either from or section is required. |

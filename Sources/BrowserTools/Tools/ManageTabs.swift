@@ -182,6 +182,12 @@ func resolveIncludeScreenshot(explicit: Bool?, default fallback: Bool) -> Bool {
     explicit ?? fallback
 }
 
+/// How a read's code blocks read, said after the view's description on a page that holds one: a
+/// `<pre>` is one fenced block, each control in it in its place in the line with its id, and page
+/// text that would look like a fence is escaped. Only a read that asked for code blocks says it
+/// (``DomSerializeOptions/codeBlocks``): any other prints neither a block nor an escape.
+let codeBlockSentence = " A ``` fenced block is the page's code as it shows it, each control in it carrying its {aloha-id} marker in place in the line; a line starting with \\``` is page text, not a fence."
+
 struct ManageTabsActionContext {
     let sessionId: String
     let toolCallId: String
@@ -214,6 +220,53 @@ func ensureTabAwake(_ tab: TabHandle, _ signal: AbortSignal?) async -> TabToolRe
 
     if wakeResult.ok { return nil }
     return TabToolResult(output: wakeResult.message ?? "", isError: true)
+}
+
+/// Whether a page read came back without the page because the page navigated while it ran
+/// (``isBenignNavigationRaceMessage(_:)``). A DOM read that failed for any other reason is not.
+func readLostToNavigation(_ result: ToolABI.InteractMarkdownResult) -> Bool {
+    result.diagnostics.domError.map(isBenignNavigationRaceMessage) ?? false
+}
+
+/// What ``readSettlingNavigationRace(_:_:_:_:readAgain:)`` leaves the caller with.
+enum NavigationRaceRead {
+    /// The first read stands: it did not race, or the tab did not settle after it.
+    case firstRead
+    /// The page the navigation landed on, read once more.
+    case readAgain(ToolABI.InteractMarkdownResult)
+    /// The navigation landed on an address the read gate refuses (a local file, any other
+    /// non-web scheme, a blank tab): the gate's reason, and no read of that page.
+    case refused(reason: String)
+    /// The turn was stopped while the tab settled or was read again.
+    case stopped
+}
+
+/// A PAGE THAT NAVIGATED DURING ITS READ is read again, once, after the tab settles on its new
+/// document. The load wait before `first` saw the page it was asked for; a navigation that starts
+/// after it -- the page's own redirect, or the browser reloading the tab right after its first
+/// load -- fails the read with the error the page tools already treat as a navigation race, and
+/// `first` holds no page at all, only that error.
+///
+/// The settle is the wake that gated the first read, then the listing, so the tab's address is
+/// the one it shows now. The read gate runs again on that address before `readAgain`: the gate
+/// that ran before the first read judged the page that is gone, and the page tools never read a
+/// tab the gate refuses. A tab that does not settle keeps the first read, and a second read that
+/// races too is returned as it is, error and all: one more read, never a chase. A read that did
+/// not race costs nothing here: the check looks at its diagnostics.
+func readSettlingNavigationRace(
+    _ first: ToolABI.InteractMarkdownResult, _ tab: TabHandle, _ tabs: TabsModel?, _ signal: AbortSignal?,
+    readAgain: () async throws -> ToolABI.InteractMarkdownResult
+) async rethrows -> NavigationRaceRead {
+    guard readLostToNavigation(first) else { return .firstRead }
+    guard await ensureTabAwake(tab, signal) == nil else {
+        return signal?.aborted == true ? .stopped : .firstRead
+    }
+    if let live = tabs as? BrowserTabSyncing { await live.syncTabsWithBrowser() }
+    if signal?.aborted == true { return .stopped }
+    if case let .rejected(reason) = validateTabUrl(TabUrlInput(url: tab.url)) { return .refused(reason: reason) }
+    let second = try await readAgain()
+    if signal?.aborted == true { return .stopped }
+    return .readAgain(second)
 }
 
 func tabIsInteractiveWeb(_ tab: TabHandle) -> Bool {
@@ -262,7 +315,10 @@ func manageTabsRead(_ tabId: String, _ tabsWindow: TabsWindow, _ ctx: ManageTabs
 
 /// What `read` returns below the tab row: the viewport line, then the page. `open` puts it
 /// under its own row, so no result describes one tab twice.
-private func readPageBody(_ tab: TabHandle, _ tabsWindow: TabsWindow, _ ctx: ManageTabsActionContext, _ includeScreenshot: Bool) async -> TabToolResult {
+///
+/// `takenIntoUse`: the caller puts the tab in use right after this read (`open`), so it counts
+/// as the tab in use already.
+private func readPageBody(_ tab: TabHandle, _ tabsWindow: TabsWindow, _ ctx: ManageTabsActionContext, _ includeScreenshot: Bool, takenIntoUse: Bool = false) async -> TabToolResult {
     let tabsModel = tabsWindow.tabs
     if case let .rejected(reason) = validateTabUrl(TabUrlInput(url: tab.url)) {
         return TabToolResult(output: reason, isError: true)
@@ -306,6 +362,21 @@ private func readPageBody(_ tab: TabHandle, _ tabsWindow: TabsWindow, _ ctx: Man
             var interactResult = try await readPage()
             if let abortedAfterDom = abortedResultOrNull(ctx.abortSignal?.aborted == true) { return abortedAfterDom }
 
+            // A page that navigated during the read is read again, once, on the document the
+            // navigation landed on, if the read gate lets that address through; the row and the
+            // address returned name that page (see `readSettlingNavigationRace`).
+            switch try await readSettlingNavigationRace(interactResult, tab, tabsModel, ctx.abortSignal, readAgain: readPage) {
+            case .firstRead:
+                break
+            case let .readAgain(landed):
+                interactResult = landed
+                url = tab.url
+            case let .refused(reason):
+                return TabToolResult(output: reason, isError: true)
+            case .stopped:
+                return TabToolResult(output: executionStoppedError, isError: true)
+            }
+
             // A CAPTCHA the host cleared after the read leaves this result describing a
             // page that is no longer there, so the remediated page is read AGAIN — once,
             // and only when the host says the page actually changed. Probed rather than
@@ -331,9 +402,22 @@ private func readPageBody(_ tab: TabHandle, _ tabsWindow: TabsWindow, _ ctx: Man
                 let headingLine = await makePageBridge(cdpTab, ctx.abortSignal ?? AbortSignal(), ctx.answerPageTracker).mainHeadingReceiptLine()
                 if !headingLine.isEmpty { sections.append(headingLine) }
             }
-            sections.append("Interactive view: the page rendered as structural markdown — # headings, - list items, [text](href) links, | a | b | table rows, and plain paragraphs. Content is clean and id-free; every actionable element (link, button, input, select, landmark) carries a trailing {aloha-id=\"ID\" tag} marker. Use that id with page_click, page_type, page_select and get_text; to act on a row or a card, use the id on its own link or button trailer. The page tools address the tab currently in use — manage_tabs open and manage_tabs use both set it. Cross-origin iframe internals (payment widgets, embedded auth) cannot be inspected and carry no inner ids; do not read payment values back out.")
+            // Off unless a host asked for it, and then nil for a page small enough to show whole.
+            let outline = ctx.webExtractionOptions.pageOutline
+                ? await snapshotAndOutline(tab, interactResult, serializeOptions, ctx,
+                                           inUse: takenIntoUse || isInUse(tab, tabsModel, ctx)) : nil
+            // A page holding a code block (or page text escaped so it opens none) says how one
+            // reads; every other page, and every page of a read that did not ask for blocks,
+            // reads as it did.
+            sections.append("Interactive view: the page rendered as structural markdown — # headings, - list items, [text](href) links, | a | b | table rows, and plain paragraphs. Content is clean and id-free; every actionable element (link, button, input, select, landmark) carries a trailing {aloha-id=\"ID\" tag} marker. Use that id with page_click, page_type, page_select and get_text; to act on a row or a card, use the id on its own link or button trailer. The page tools address the tab currently in use — manage_tabs open and manage_tabs use both set it. Cross-origin iframe internals (payment widgets, embedded auth) cannot be inspected and carry no inner ids; do not read payment values back out."
+                + (serializeOptions.codeBlocks && readHoldsCodeFenceLines(interactResult.markdown) ? codeBlockSentence : "")
+                + (outline == nil ? "" : " This page was too long to show whole, so below is its outline and first lines; page_grep finds any text or element on it and page_read shows any of its lines or sections."))
 
-            if !interactResult.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let outline {
+                // Still inside the interactive page fence: a host that finds a page in a result by
+                // that fence finds this one the same way.
+                sections.append(wrapInteractivePageMarkdown(outline))
+            } else if !interactResult.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 sections.append(wrapInteractivePageMarkdown(interactResult.markdown))
             } else if interactResult.diagnostics.domError != nil || interactResult.diagnostics.serializeError != nil {
                 let reason = interactResult.diagnostics.domError ?? interactResult.diagnostics.serializeError ?? "unknown"
@@ -390,6 +474,56 @@ private func readPageBody(_ tab: TabHandle, _ tabsWindow: TabsWindow, _ ctx: Man
     }
 }
 
+/// With `pageOutline` on: files this read as the tab's newest snapshot -- a small page too, so
+/// `page_grep` and `page_read` can answer about it -- and returns what to show in place of the
+/// page when it is too long to show whole: the outline, then the form fields marked against the
+/// outline. nil means the page is shown exactly as it would be with the option off.
+///
+/// "Too long" is over `ALOHAJET_PAGE_OUTLINE_MIN_TOKENS`, or over the observation cap when one is
+/// set and lower, or cut by that cap anyway. A page the cap would have cut is never shown cut: its
+/// middle is the part an outline and a search over the whole snapshot are for. The outline itself
+/// is held to that cap too (``PageOutline/Limits``).
+///
+/// Filed under `tab.id` read NOW, after the read: a tab opened in this call was addressed by a
+/// provisional id until the read attached it. The fingerprint is taken after the read too: the
+/// read stamps the ids it describes onto the page and the fingerprint covers them, so one taken
+/// before would never match again. A later search compares against it to tell whether these line
+/// numbers still describe the page.
+///
+/// `inUse`: whether page_grep and page_read, which answer about the tab in use, will answer
+/// about this tab. When not, the outline says to take it first.
+private func snapshotAndOutline(
+    _ tab: TabHandle, _ result: ToolABI.InteractMarkdownResult,
+    _ serializeOptions: DomSerializeOptions, _ ctx: ManageTabsActionContext, inUse: Bool
+) async -> String? {
+    // A host's own snapshotting may not separate the page from the trailer; then the markdown
+    // it returned is the only text there is, and nothing can be said about a cap.
+    let separated = !result.snapshotMarkdown.isEmpty
+    let text = separated ? result.snapshotMarkdown : result.markdown
+    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    let fingerprint = await (tab as? PageFingerprintReading)?.currentPageFingerprint(ctx.abortSignal)
+    let snapshot = pageSnapshotStore.store(
+        scope: ctx.sessionId, tabId: tab.id, url: tab.url,
+        title: tab.title?.isEmpty == false ? tab.title : nil,
+        text: text, fingerprint: fingerprint, serializeOptions: serializeOptions)
+
+    let trailer = separated ? result.formFieldTrailer : ""
+    let cutByCap = separated && result.markdown != text + (trailer.isEmpty ? "" : "\n" + trailer)
+    let limits = PageOutline.Limits.fromEnvironment()
+    guard snapshot.approxTokens > limits.threshold || cutByCap else { return nil }
+
+    let outline = PageOutline.render(snapshot, budget: limits.budget, notInUseTabId: inUse ? nil : tab.id)
+    let fields = AgentDOMService.remarkFormFieldTrailer(trailer, against: outline)
+    return fields.isEmpty ? outline : outline + "\n" + fields
+}
+
+/// Whether `tab` is the tab the page tools address, under whichever id the session holds for it:
+/// the id a tab was taken into use by can be one it has since replaced on attach.
+private func isInUse(_ tab: TabHandle, _ tabs: TabsModel, _ ctx: ManageTabsActionContext) -> Bool {
+    guard let inUse = inUseTabId(session: ctx.session, tabs: tabs) else { return false }
+    return inUse == tab.id || tabs.tab(inUse) === tab
+}
+
 private func viewportLine(_ tab: TabHandle) -> String? {
     guard let bounds = tab.viewportBounds(), bounds.width > 0, bounds.height > 0 else { return nil }
     return "Viewport: \(bounds.width)x\(bounds.height)"
@@ -433,7 +567,7 @@ func manageTabsOpen(_ url: String, _ tabsWindow: TabsWindow, _ ctx: ManageTabsAc
     // provisional id and acquires its real Chrome target id only when this read attaches
     // it. Naming the tab any earlier prints an id that dies with this process — which is
     // exactly what `Tab ID: tab-XXXX` was, an id `manage_tabs list` had never heard of.
-    let opened = await readPageBody(newTab, tabsWindow, ctx, includeScreenshot)
+    let opened = await readPageBody(newTab, tabsWindow, ctx, includeScreenshot, takenIntoUse: use)
     let tabId = newTab.id
     if use { session.setActiveBrowserTab(tabId) }
 
@@ -446,6 +580,11 @@ func manageTabsOpen(_ url: String, _ tabsWindow: TabsWindow, _ ctx: ManageTabsAc
     if !opened.isError, let body = opened.output,
        !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         outputLines.append(body)
+    } else if opened.isError, case let .rejected(reason) = validateTabUrl(TabUrlInput(url: newTab.url)),
+              opened.output == reason {
+        // The page navigated while it was read, to an address the read gate refuses: the gate's
+        // reason says why no page follows, as a read of this tab says it.
+        outputLines.append(reason)
     }
 
     return TabToolResult(
@@ -509,6 +648,9 @@ func manageTabsClose(_ tabId: String, _ tabsWindow: TabsWindow, _ ctx: ManageTab
 
     ctx.session.unregisterNetworkRecordingTab(tabId)
     ctx.session.clearActiveBrowserTabIfMatches(tabId)
+    // A closed tab's snapshot answers nothing any more, under either id it was addressed by.
+    pageSnapshotStore.evict(scope: ctx.sessionId, tabId: tab.id)
+    if tabId != tab.id { pageSnapshotStore.evict(scope: ctx.sessionId, tabId: tabId) }
     // The tab holding the agent's latest observation closes after the turn's answer receipts are
     // taken, when a runner asked for that (see `AnswerPageTracker`); to the agent it is closed now.
     // A deferred close still takes the tab out of use, as a close does, so the page tools do not

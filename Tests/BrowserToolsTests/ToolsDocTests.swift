@@ -130,11 +130,14 @@ func renderToolsDoc() -> String {
         last selected. Elements are addressed by `aloha-id`, the stable ref a `manage_tabs read`
         prints next to each actionable element; see [Stable element refs](../README.md#stable-element-refs).
 
+        `page_grep` and `page_read` come with page outlines: the MCP server lists them unless
+        `ALOHAJET_PAGE_OUTLINE` is `0`, `false`, `off` or `no`.
+
         | tool | reads or writes |
         | --- | --- |
 
         """
-    let schemas = getNativeAgentToolSchemas()
+    let schemas = getNativeAgentToolSchemas(includePageOutline: true)
     for schema in schemas {
         let readOnly = nativeAgentToolReadOnlyHints[schema.name] ?? false
         out += "| [`\(schema.name)`](#\(schema.name)) | \(readOnly ? "read-only" : "drives the page") |\n"

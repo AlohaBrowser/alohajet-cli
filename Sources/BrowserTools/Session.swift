@@ -31,12 +31,27 @@ import Glibc
 ///   round-trip plus image tokens on every read. It is a cost choice, not a capability
 ///   gap: an explicit `include_screenshot: true` comes back on `RawToolResult.images`
 ///   for any front end that can carry pixels.
+/// - `codeBlocks: true` — a `<pre>` reads as one fenced code block, as the page shows it.
+///   This package's serializer prints the block; a library consumer with a pass of its own
+///   over the nodes leaves it off unless that pass carries the block's text.
 public extension AgentWebExtractionOptions {
     nonisolated static let enriched = AgentWebExtractionOptions(
         cleanDom: true,
         extractSiteJson: false,
         defaultIncludeScreenshot: false,
-        batchHints: true)
+        batchHints: true,
+        codeBlocks: true)
+
+    /// ``enriched``, with page outlines on unless `ALOHAJET_PAGE_OUTLINE` turns them off
+    /// (``pageOutlineEnabledInEnvironment()``): what this package's MCP server runs with. Not its
+    /// one-shot commands: an outline points to page_grep and page_read, which only a long-lived
+    /// host serves. `enriched` itself leaves page outlines off for the same reason: a library
+    /// consumer turns them on by setting the field when it serves those two tools.
+    static func enrichedFromEnvironment() -> AgentWebExtractionOptions {
+        var options = AgentWebExtractionOptions.enriched
+        options.pageOutline = pageOutlineEnabledInEnvironment()
+        return options
+    }
 }
 
 public enum BrowserToolSessionError: Error, CustomStringConvertible, Sendable {
@@ -122,7 +137,9 @@ public struct AgentOwnedTabs: Sendable {
         self.networkDir = networkDir
         self.webExtractionOptions = webExtractionOptions
         self.webSocketEndpoint = webSocketEndpoint
-        self.tools = Dictionary(uniqueKeysWithValues: getNativeAgentTools().map { ($0.name, $0) })
+        // The snapshot tools are registered whatever the options say, and advertised only when
+        // `pageOutline` is on (``toolNames``): an unadvertised tool is reached only by name.
+        self.tools = Dictionary(uniqueKeysWithValues: getNativeAgentTools(includePageOutline: true).map { ($0.name, $0) })
         if let networkDir {
             try? FileManager.default.createDirectory(atPath: networkDir, withIntermediateDirectories: true)
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: networkDir)
@@ -268,8 +285,12 @@ public struct AgentOwnedTabs: Sendable {
             webExtractionOptions: webExtractionOptions, webSocketEndpoint: endpoint)
     }
 
-    public var toolNames: [String] { nativeAgentToolNames }
-    public var toolSchemas: [NativeToolSchema] { getNativeAgentToolSchemas() }
+    public var toolNames: [String] {
+        webExtractionOptions.pageOutline ? nativeAgentToolNames + pageOutlineToolNames : nativeAgentToolNames
+    }
+    public var toolSchemas: [NativeToolSchema] {
+        getNativeAgentToolSchemas(includePageOutline: webExtractionOptions.pageOutline)
+    }
     public func toolSchema(_ name: String) -> NativeToolSchema? { getNativeAgentToolSchema(name) }
 
     /// The tabs model the tools act on, for a caller that needs the tabs themselves rather

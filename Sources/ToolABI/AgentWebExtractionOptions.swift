@@ -33,17 +33,42 @@ public nonisolated struct AgentWebExtractionOptions: Sendable, Equatable {
     /// is where the model is actually looking, and it costs nothing on the rounds where the model got it right.
     /// Baseline OFF, so the OFF path is byte-identical.
     public var batchHints: Bool
+    /// Return a big page as an outline plus its first lines, and keep a line-numbered snapshot of
+    /// every page read so `page_grep` and `page_read` can answer from it.
+    ///
+    /// WHY AN OUTLINE. A page over a few thousand tokens rides in the context for every remaining
+    /// round, and on a big table or a long document most of it is never looked at again. An
+    /// outline says where things are, and the two snapshot tools fetch only the part the task
+    /// needs — the way a coding agent reads a large source file. Baseline OFF, so the OFF path is
+    /// byte-identical, and `.enriched` does not turn it on: a host that serves `page_grep` and
+    /// `page_read` sets it. This package's MCP server has it on unless `ALOHAJET_PAGE_OUTLINE`
+    /// is 0, false, off or no.
+    public var pageOutline: Bool
+    /// Read each `<pre>` as one fenced code block, its lines as the page shows them and each
+    /// control in it in its place in the line (``DomSerializeOptions/codeBlocks``).
+    ///
+    /// Baseline OFF, so the OFF path is byte-identical: the walk reads a `<pre>` node by node, no
+    /// page text is escaped, and nothing the read hands on -- the whitespace pass, the observation
+    /// cap, the outline, `manage_tabs`'s description of the view -- takes a line for code.
+    /// A host that turns it on must carry the node field the block's text rides on
+    /// (`DomContent.preformatted`) through any pass of its own over the nodes, or every `<pre>`
+    /// reads empty.
+    public var codeBlocks: Bool
 
     public init(
         cleanDom: Bool = false,
         extractSiteJson: Bool = false,
         defaultIncludeScreenshot: Bool = true,
-        batchHints: Bool = false
+        batchHints: Bool = false,
+        pageOutline: Bool = false,
+        codeBlocks: Bool = false
     ) {
         self.cleanDom = cleanDom
         self.extractSiteJson = extractSiteJson
         self.defaultIncludeScreenshot = defaultIncludeScreenshot
         self.batchHints = batchHints
+        self.pageOutline = pageOutline
+        self.codeBlocks = codeBlocks
     }
 
     /// The all-baseline carrier (every improvement OFF, screenshot default `true`).
@@ -57,6 +82,7 @@ public nonisolated struct AgentWebExtractionOptions: Sendable, Equatable {
         DomSerializeOptions(
             includeUrls: includeUrls,
             cleanDom: cleanDom,
-            extractSiteJson: extractSiteJson)
+            extractSiteJson: extractSiteJson,
+            codeBlocks: codeBlocks)
     }
 }

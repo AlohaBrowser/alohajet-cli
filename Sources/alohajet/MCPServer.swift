@@ -94,7 +94,9 @@ enum MCPServer {
                 }
                 if session == nil, sessionFailure == nil {
                     do {
-                        let connected = try await connect(args)
+                        // Page outlines follow ALOHAJET_PAGE_OUTLINE here, as `tools/list` does:
+                        // this server serves the page_grep and page_read an outline points to.
+                        let connected = try await connect(args, webExtractionOptions: .enrichedFromEnvironment())
                         // A host that kills the server instead of closing stdin must not
                         // leave the browser behind. No-op for an attached one.
                         connected.installSignalReaper()
@@ -139,8 +141,11 @@ enum MCPServer {
     /// package's own registry — `Schemas.swift` is the single source of truth and nothing
     /// is re-authored here. Its `inputSchema` is already JSON Schema in `JSValue` form, so
     /// the adapter this was budgeted for turned out to be the identity function.
+    ///
+    /// The two snapshot tools follow the nine unless `ALOHAJET_PAGE_OUTLINE` turns page outlines
+    /// off -- the same switch that makes a read return an outline that names them.
     static func toolDescriptors() -> [JSValue] {
-        getNativeAgentToolSchemas().map { schema in
+        getNativeAgentToolSchemas(includePageOutline: pageOutlineEnabledInEnvironment()).map { schema in
             var members: [(String, JSValue)] = [("name", .string(schema.name))]
             if let description = schema.description {
                 members.append(("description", .string(description)))

@@ -99,6 +99,17 @@ public protocol TabDebuggerFactory: Sendable {
 /// Builds the page-side DOM-extraction script. Supplied by the native shell.
 public protocol DomTreeScriptProvider: Sendable {
     nonisolated func buildDomTreeScript(highlight: Bool, focusInteractive: Bool) -> String
+    /// The same script, reading each `<pre>` as one code block when `codeBlocks` is set
+    /// (``buildAgentDomTreeScript(highlight:focusInteractive:codeBlocks:)``).
+    nonisolated func buildDomTreeScript(highlight: Bool, focusInteractive: Bool, codeBlocks: Bool) -> String
+}
+
+public extension DomTreeScriptProvider {
+    /// A provider that knows nothing of code blocks walks a `<pre>` node by node, which the
+    /// serializer reads as it did before blocks.
+    nonisolated func buildDomTreeScript(highlight: Bool, focusInteractive: Bool, codeBlocks: Bool) -> String {
+        buildDomTreeScript(highlight: highlight, focusInteractive: focusInteractive)
+    }
 }
 
 // MARK: - Options & result types
@@ -224,6 +235,11 @@ public nonisolated struct InteractMarkdownResult: Sendable {
     public var markdown: String
     public var screenshot: String?
     public var diagnostics: InteractMarkdownDiagnostics
+    /// The page after the legend and whitespace pass, BEFORE the observation cap and without the
+    /// form-field trailer. See ``ToolABI/InteractMarkdownResult/snapshotMarkdown``.
+    public var snapshotMarkdown: String = ""
+    /// The form-field trailer appended to `markdown`, alone; empty when there is none.
+    public var formFieldTrailer: String = ""
 }
 
 private extension ClickElementOptions {
@@ -383,10 +399,17 @@ public final class AgentDOMService {
 
     /// Caches both the typed and raw forms. Nothing is written to disk: an earlier build
     /// dumped the raw DOM to `dom.json`, which put page content somewhere nobody asked for it.
+    ///
+    /// `codeBlocks` reads each `<pre>` as one code block (`DomContent.preformatted`), for a read
+    /// this package's serializer prints. Off unless asked: a host whose own pass over the nodes
+    /// (``sealedRegionProvider``) or serializer does not carry `preformatted` would lose every
+    /// `<pre>`'s text.
     @discardableResult
-    public func getDOM(highlight: Bool = true, focusInteractive: Bool = false, signal: AbortSignal? = nil) async throws -> [DomNode] {
+    public func getDOM(highlight: Bool = true, focusInteractive: Bool = false, codeBlocks: Bool = false,
+                       signal: AbortSignal? = nil) async throws -> [DomNode] {
         try throwIfAborted(signal)
-        let script = domScriptProvider.buildDomTreeScript(highlight: highlight, focusInteractive: focusInteractive)
+        let script = domScriptProvider.buildDomTreeScript(
+            highlight: highlight, focusInteractive: focusInteractive, codeBlocks: codeBlocks)
         let layer = tab.layer
         let result = try await raceAbort(signal) { try await layer.executeJavaScript(script) }
         try throwIfAborted(signal)
@@ -1201,8 +1224,8 @@ public final class AgentDOMService {
     /// Gathers the page's own embedded structured data — JSON-LD, the `__NEXT_DATA__` hydration
     /// payload, and (best-effort) the Shopify `/products.json` feed — and parses it off the page
     /// thread. `nil` when the page exposes no usable product data or the snippet fails, so the
-    /// caller prepends nothing.
-    private func collectSiteJsonBlock(_ signal: AbortSignal?) async -> String? {
+    /// caller prepends nothing. `codeBlocks` is the read's (``siteJsonStructuredBlock``).
+    private func collectSiteJsonBlock(_ signal: AbortSignal?, codeBlocks: Bool) async -> String? {
         let script = """
         (async () => {
               const out = { jsonLd: [], nextData: null, shopify: null };
@@ -1240,7 +1263,8 @@ public final class AgentDOMService {
         return siteJsonStructuredBlock(
             jsonLdScripts: (result.array("jsonLd") ?? []).compactMap(\.stringValue),
             nextData: result.string("nextData"),
-            shopifyProductsJson: result.string("shopify"))
+            shopifyProductsJson: result.string("shopify"),
+            codeBlocks: codeBlocks)
     }
 
     // MARK: Markdown
@@ -1353,7 +1377,7 @@ public final class AgentDOMService {
             if !node.positioning.isVisible { continue }
             let raw = attrs["name"] ?? attrs["aria-label"] ?? attrs["placeholder"] ?? ""
             let name = raw.isEmpty ? "" : " (" + String(raw.prefix(40)) + ")"
-            let hidden = view.contains(node.id) ? "" : "  [not in the view above]"
+            let hidden = view.contains(node.id) ? "" : notInViewMarker
             lines.append("  " + node.id + name + " " + tag + hidden)
             if lines.count >= 12 { break }
         }
@@ -1362,17 +1386,73 @@ public final class AgentDOMService {
             + lines.joined(separator: "\n")
     }
 
-    static func cappedObservation(markdown: String, tokenCount: Int, cap: Int?) -> (markdown: String, tokenCount: Int) {
+    /// The marker ``formFieldTrailer(_:renderedInto:)`` puts on a field whose id the view lacks.
+    static let notInViewMarker = "  [not in the view above]"
+
+    /// `trailer` with every field's `[not in the view above]` marker recomputed against `view`.
+    ///
+    /// The trailer is built against the markdown the read returned. A caller that shows the model
+    /// something else in its place -- an outline of a big page -- has to re-ask the same question
+    /// of what it shows, or the marker would claim a field is visible when it is not. Each field
+    /// line is `  ID (name) tag`, the id first, so this reads the id back from the line it wrote
+    /// and asks only `view.contains(id)`, as the builder does. Lines it does not recognise, the
+    /// heading among them, pass through untouched.
+    static func remarkFormFieldTrailer(_ trailer: String, against view: String) -> String {
+        guard !trailer.isEmpty else { return trailer }
+        return trailer.components(separatedBy: "\n").map { line -> String in
+            guard line.hasPrefix("  ") else { return line }
+            let bare = line.hasSuffix(notInViewMarker) ? String(line.dropLast(notInViewMarker.count)) : line
+            guard let id = bare.dropFirst(2).split(separator: " ", maxSplits: 1).first, !id.isEmpty else { return line }
+            return view.contains(String(id)) ? bare : bare + notInViewMarker
+        }.joined(separator: "\n")
+    }
+
+    /// `codeBlocks` is the read's (``DomSerializeOptions/codeBlocks``): only a read that asked for
+    /// code blocks has any, and any other read is cut as it was before blocks.
+    static func cappedObservation(markdown: String, tokenCount: Int, cap: Int?, codeBlocks: Bool = false)
+        -> (markdown: String, tokenCount: Int)
+    {
         guard let cap, cap > 0 else { return (markdown, tokenCount) }
         let estTokens = tokenCount > 0 ? tokenCount : (markdown.count + 3) / 4
         guard estTokens > cap else { return (markdown, tokenCount) }
         let charBudget = max(400, Int(Double(markdown.count) * Double(cap) / Double(max(1, estTokens))))
         let headChars = min(markdown.count, (charBudget * 4) / 5)
         let tailChars = max(0, min(markdown.count - headChars, charBudget - headChars))
-        let head = String(markdown.prefix(headChars))
-        let tail = tailChars > 0 ? String(markdown.suffix(tailChars)) : ""
+        var head = String(markdown.prefix(headChars))
+        var tail = tailChars > 0 ? String(markdown.suffix(tailChars)) : ""
+        guard markdown.count - head.count - tail.count > 0 else { return (markdown, tokenCount) }
+        // A CUT INSIDE A CODE BLOCK is made at a line's end, and the block is closed where the
+        // head stops and opened again where the tail starts: a head that stopped mid-block left
+        // the block open over the truncation note, and the tail's closing fence then read as the
+        // opening of a block running to the end. See ``fenceSafeCut``.
+        let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false)
+        let fences = codeBlocks ? codeFences(lines.map(String.init)) : []
+        var fenced = [Bool](repeating: false, count: lines.count)
+        var headClose = ""
+        var tailOpen = ""
+        if !fences.isEmpty {
+            for fence in fences {
+                for index in fence.open...(fence.close ?? lines.count - 1) { fenced[index] = true }
+            }
+            let cut = fenceSafeCut(lineLengths: lines.map(\.count), fences: fences,
+                                   headChars: head.count, tailChars: tail.count)
+            head = String(markdown.prefix(cut.headChars))
+            tail = cut.tailChars > 0 ? String(markdown.suffix(cut.tailChars)) : ""
+            // A line cut inside says how much of it is not shown, as page_read does.
+            headClose = (cut.headLineLeft.map { "\u{2026} [\(PageOutline.grouped($0)) more characters on this line]" } ?? "")
+                + (cut.closeTicks.map { "\n" + String(repeating: "`", count: $0) } ?? "")
+            tailOpen = (cut.openTicks.map { String(repeating: "`", count: $0) + "\n" } ?? "")
+                + (cut.tailLineLeft.map { "[\(PageOutline.grouped($0)) earlier characters on this line] \u{2026}" } ?? "")
+        }
         let hiddenChars = markdown.count - head.count - tail.count
-        guard hiddenChars > 0 else { return (markdown, tokenCount) }
+        // A TAIL THAT STARTS INSIDE A LINE of page text starts with whatever that line holds there:
+        // backticks then open a block that runs to the end. Escaped like any page text that looks
+        // like a fence (``escapingCodeFences``).
+        var shownTail = tail
+        if codeBlocks, !tail.isEmpty, tailOpen.isEmpty, markdown.dropLast(tail.count).last.map({ $0 != "\n" }) ?? false {
+            let firstLine = String(tail.prefix { $0 != "\n" })
+            shownTail = escapingCodeFences(firstLine) + tail.dropFirst(firstLine.count)
+        }
         // HOW MANY TABLE ROWS WENT MISSING, said outright.
         //
         // The cap keeps the head and the TAIL, so a truncated page still ends in its footer and
@@ -1386,20 +1466,169 @@ public final class AgentDOMService {
         // table. A row count is the one thing that turns "some text is hidden" into "your list is
         // incomplete". Prose keeps the old wording, so a page that was merely long is not accused
         // of hiding a list it never had.
+        //
+        // A `|` line inside a code block is code (an ASCII diagram, a markdown example), not a
+        // row: an RFC's diagrams would have claimed a table was cut.
         let hiddenSlice = markdown.dropFirst(head.count).dropLast(tail.count)
-        let hiddenRows = hiddenSlice.split(separator: "\n")
-            .filter { $0.trimmingCharacters(in: .whitespaces).hasPrefix("|") }
+        var firstHiddenLine = 0
+        if !fences.isEmpty {
+            var lineEnd = lines.first?.count ?? 0
+            while firstHiddenLine + 1 < lines.count, lineEnd < head.count {
+                firstHiddenLine += 1
+                lineEnd += lines[firstHiddenLine].count + 1
+            }
+        }
+        let hiddenRows = hiddenSlice.split(separator: "\n", omittingEmptySubsequences: false)
+            .enumerated()
+            .filter { index, line in
+                let number = firstHiddenLine + index
+                return !(number < fenced.count && fenced[number]) && line.trimmingCharacters(in: .whitespaces).hasPrefix("|")
+            }
             .count
         let rowNote = hiddenRows > 0
             ? " INCLUDING \(hiddenRows) TABLE ROW\(hiddenRows == 1 ? "" : "S") \u{2014} the list you can see is INCOMPLETE,"
               + " so do not answer from it: narrow the filter, sort so the rows you need come"
               + " first, or reduce the page size until the whole table fits"
             : " scroll or read a specific section for detail"
-        let capped = head
-            + "\n\n… [observation truncated: ~\(estTokens - cap) tokens / \(hiddenChars) chars hidden to fit the context budget;\(rowNote)] …\n\n"
-            + tail
+        // A cut moved to keep a code block whole hides more or less than the plain cut: the tokens
+        // said to be hidden are then those of the characters hidden.
+        let hiddenTokens = fences.isEmpty ? estTokens - cap
+            : Int((Double(hiddenChars) * Double(estTokens) / Double(max(1, markdown.count))).rounded())
+        let capped = head + headClose
+            + "\n\n… [observation truncated: ~\(hiddenTokens) tokens / \(hiddenChars) chars hidden to fit the context budget;\(rowNote)] …\n\n"
+            + tailOpen + shownTail
         return (capped, cap)
     }
+
+    /// Reading fix: collapse junk whitespace WITHOUT destroying the renderer's leading
+    /// structural indent (list items / nested interactive elements indent by ~2 spaces per
+    /// nesting level; headings, table rows and paragraphs are flush-left). Per line: keep the
+    /// leading-space indent, collapse internal whitespace runs, drop trailing; then squeeze 3+
+    /// blank lines to one. A code block's lines (``fencedLineMask``) are the code's own spacing --
+    /// indentation, tabs, aligned columns -- and only lose trailing blanks. Only a read that asked
+    /// for code blocks (`codeBlocks`) has any: on any other every line is tidied.
+    static func tidiedWhitespace(_ markdown: String, codeBlocks: Bool = false) -> String {
+        let lines = markdown.components(separatedBy: "\n")
+        let fenced = codeBlocks ? fencedLineMask(lines) : [Bool](repeating: false, count: lines.count)
+        return lines
+            .enumerated()
+            .map { index, line in
+                if fenced[index] {
+                    return line.lastIndex(where: { $0 != " " && $0 != "\t" }).map { String(line[...$0]) } ?? ""
+                }
+                let indent = line.prefix { $0 == " " }
+                let rest = line.dropFirst(indent.count)
+                    .replacingOccurrences(of: "[ \t]+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespaces)
+                return rest.isEmpty ? "" : String(indent) + rest
+            }
+            .joined(separator: "\n")
+            .replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+    }
+
+    /// Where ``cappedObservation`` cuts a page that holds code blocks. A cut that falls inside a
+    /// block moves to a line's end within the part kept -- the head keeps fewer characters, the
+    /// tail starts later -- and the block is closed after the head (`closeTicks`) and opened again
+    /// before the tail (`openTicks`), with the block's own fence. When nothing of the block's code
+    /// would be left on that side, the cut moves past the whole block instead: no empty block.
+    /// A cut outside every block stays where it was.
+    ///
+    /// A LONG LINE IS CUT INSIDE. When a line of more than ``longCodeLine`` characters holds all
+    /// the code the cut would keep on that side, or the part of a line the cut would keep is more
+    /// than the whole lines it keeps and more than ``longCodeLine`` characters, the cut stays in
+    /// that line and says how many of its characters are left out
+    /// (`headLineLeft`, `tailLineLeft`): a page of one long line in a `<pre>` (raw JSON, a minified
+    /// file) read as nothing but the truncation note, and a license line above a minified file
+    /// stood in for the whole file.
+    static func fenceSafeCut(lineLengths: [Int], fences: [CodeFence], headChars: Int, tailChars: Int)
+        -> (headChars: Int, tailChars: Int, closeTicks: Int?, openTicks: Int?, headLineLeft: Int?, tailLineLeft: Int?)
+    {
+        guard !lineLengths.isEmpty else { return (headChars, tailChars, nil, nil, nil, nil) }
+        var starts: [Int] = []
+        starts.reserveCapacity(lineLengths.count)
+        var offset = 0
+        for length in lineLengths {
+            starts.append(offset)
+            offset += length + 1
+        }
+        let total = offset - 1
+        let lastLine = lineLengths.count - 1
+        // The line holding the character at `position`, the newline that ends it included.
+        func line(at position: Int) -> Int {
+            var low = 0
+            var high = lastLine
+            while low < high {
+                let mid = (low + high + 1) / 2
+                if starts[mid] <= position { low = mid } else { high = mid - 1 }
+            }
+            return low
+        }
+        func fence(holding line: Int) -> CodeFence? {
+            fences.first { $0.open <= line && line <= ($0.close ?? lastLine) }
+        }
+        // A line of ordinary length is kept whole or not at all: a sliver of it reads as nothing.
+        func cutsInside(partial: Int, whole: Int, line: Int) -> Bool {
+            partial > 0 && ((whole == 0 && lineLengths[line] > longCodeLine) || (partial > whole && partial > longCodeLine))
+        }
+
+        var head = headChars
+        var closeTicks: Int?
+        var headLineLeft: Int?
+        if head > 0 {
+            let last = line(at: head - 1)
+            if let block = fence(holding: last) {
+                let whole = head >= starts[last] + lineLengths[last]
+                if !(whole && last == block.close) {
+                    let keptWhole = whole ? last : last - 1
+                    // The code kept whole, and the part of a code line the cut keeps.
+                    let wholeCode = keptWhole > block.open ? starts[keptWhole] + lineLengths[keptWhole] - starts[block.open + 1] : 0
+                    let partial = whole || last == block.open || last == block.close ? 0 : head - starts[last]
+                    if cutsInside(partial: partial, whole: wholeCode, line: last) {
+                        headLineLeft = lineLengths[last] - partial
+                        closeTicks = block.ticks
+                    } else if keptWhole <= block.open {
+                        head = max(0, starts[block.open] - 1)
+                    } else {
+                        head = starts[keptWhole] + lineLengths[keptWhole]
+                        closeTicks = block.ticks
+                    }
+                }
+            }
+        }
+        var tail = tailChars
+        var openTicks: Int?
+        var tailLineLeft: Int?
+        if tail > 0 {
+            let start = total - tail
+            let first = line(at: start)
+            if let block = fence(holding: first) {
+                let fromLineStart = start == starts[first]
+                if !(fromLineStart && first == block.open) {
+                    let keptWhole = fromLineStart ? first : first + 1
+                    let codeEnd = block.close ?? lastLine + 1
+                    let wholeCode = keptWhole < codeEnd ? starts[codeEnd - 1] + lineLengths[codeEnd - 1] - starts[keptWhole] : 0
+                    let partial = fromLineStart || first == block.open || first == block.close
+                        ? 0 : starts[first] + lineLengths[first] - start
+                    if cutsInside(partial: partial, whole: wholeCode, line: first) {
+                        tailLineLeft = start - starts[first]
+                        openTicks = block.ticks
+                    } else if let close = block.close, keptWhole >= close {
+                        tail = close < lastLine ? total - starts[close + 1] : 0
+                    } else if keptWhole > lastLine {
+                        tail = 0
+                    } else {
+                        tail = total - starts[keptWhole]
+                        openTicks = block.ticks
+                    }
+                }
+            }
+        }
+        return (head, tail, closeTicks, openTicks, headLineLeft, tailLineLeft)
+    }
+
+    /// Characters of one code line past which ``fenceSafeCut`` cuts inside it rather than drop it
+    /// for the shorter whole lines beside it: the most the read printed of any text before blocks.
+    static let longCodeLine = fullContentTextCap
 
     /// Extracts the DOM and serializes it to markdown, optionally capturing a
     /// screenshot, returning timing diagnostics and any per-stage errors.
@@ -1416,7 +1645,8 @@ public final class AgentDOMService {
             var nodes: [DomNode] = []
             var domError: String?
             do {
-                nodes = try await getDOM(highlight: highlight, focusInteractive: false, signal: signal)
+                nodes = try await getDOM(
+                    highlight: highlight, focusInteractive: false, codeBlocks: serializeOptions.codeBlocks, signal: signal)
             } catch {
                 if isAbortError(error) { throw error }
                 domError = describeError(error, includeName: true)
@@ -1449,28 +1679,13 @@ public final class AgentDOMService {
             // structured data and prepend a compact product summary so facts the visual
             // serialization misses (component-painted name/price) still reach the model.
             if serializeOptions.extractSiteJson {
-                if let block = await collectSiteJsonBlock(signal), !block.isEmpty {
+                if let block = await collectSiteJsonBlock(signal, codeBlocks: serializeOptions.codeBlocks), !block.isEmpty {
                     markdown = block + "\n\n" + markdown
                 }
                 try throwIfAborted(signal)
             }
 
-            // Reading fix: collapse junk whitespace WITHOUT destroying the renderer's leading
-            // structural indent (list items / nested interactive elements indent by ~2 spaces
-            // per nesting level; headings, table rows and paragraphs are flush-left). Per line:
-            // keep the leading-space indent, collapse internal whitespace runs, drop trailing;
-            // then squeeze 3+ blank lines to one.
-            markdown = markdown
-                .components(separatedBy: "\n")
-                .map { line in
-                    let lead = line.prefix { $0 == " " }
-                    let rest = line.dropFirst(lead.count)
-                        .replacingOccurrences(of: "[ \t]+", with: " ", options: .regularExpression)
-                        .trimmingCharacters(in: .whitespaces)
-                    return rest.isEmpty ? "" : String(lead) + rest
-                }
-                .joined(separator: "\n")
-                .replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+            markdown = Self.tidiedWhitespace(markdown, codeBlocks: serializeOptions.codeBlocks)
 
             // Occlusion legend: name each covering overlay ONCE at the top (the per-node
             // [occ:id] markers reference it), so the model sees "one banner covers the
@@ -1481,13 +1696,17 @@ public final class AgentDOMService {
             }
 
             try throwIfAborted(signal)
+            // The whole page, kept before the cap cuts its middle: a snapshot built from the
+            // capped text would be blind to exactly the rows a search over it is meant to reach.
+            let snapshotMarkdown = markdown
             var tokenCount = estimateTokenCount(markdown)
 
             // P0: cap this single observation to ALOHAJET_MAX_OBS_TOKENS so one huge
             // page can't blow a small model's context window (e.g. Qwen3-32B = 40_960)
             // on its own. Off when unset/0. See `cappedObservation` for the policy.
             let cappedObs = Self.cappedObservation(
-                markdown: markdown, tokenCount: tokenCount, cap: Self.maxObservationTokens())
+                markdown: markdown, tokenCount: tokenCount, cap: Self.maxObservationTokens(),
+                codeBlocks: serializeOptions.codeBlocks)
             markdown = cappedObs.markdown
             tokenCount = cappedObs.tokenCount
             // APPENDED AFTER THE CAP, deliberately. The trailer is the part of an observation
@@ -1529,7 +1748,9 @@ public final class AgentDOMService {
             // visible on screen so a read isn't just an imperceptible flash. // @allow
             try? await Task.sleep(nanoseconds: Self.readHighlightLingerNanos)
             await removeHighlights()
-            return InteractMarkdownResult(markdown: markdown, screenshot: screenshot, diagnostics: diagnostics)
+            return InteractMarkdownResult(
+                markdown: markdown, screenshot: screenshot, diagnostics: diagnostics,
+                snapshotMarkdown: snapshotMarkdown, formFieldTrailer: fields)
         } catch {
             await removeHighlights()
             throw error
@@ -1922,6 +2143,14 @@ func parseDomNode(_ value: JSValue) -> DomNode? {
     var content = DomContent()
     if let contentValue = value["content"] {
         content.comprehensiveText = contentValue.string("comprehensiveText")
+        // A code block's text and the controls in it (see `DomContent.preformatted`).
+        if let segments = contentValue.array("preformatted") {
+            content.preformatted = segments.compactMap { segment -> PreformattedSegment? in
+                if let text = segment.stringValue { return .text(text) }
+                guard let id = segment.string("id"), !id.isEmpty else { return nil }
+                return .control(id: id, text: segment.string("t") ?? "")
+            }
+        }
         if let optionValue = contentValue["optionData"], case .object = optionValue {
             let options = (optionValue.array("options") ?? []).map { option in
                 DomSelectOption(

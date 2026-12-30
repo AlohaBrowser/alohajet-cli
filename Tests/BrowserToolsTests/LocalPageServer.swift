@@ -12,20 +12,36 @@ import Darwin
 // python3 script to a temp file and runs it; this package has no python dependency and
 // should not acquire one to serve four hundred bytes of HTML.
 //
-// KNOWN CEILING: one connection at a time, one response body, no keep-alive, no MIME table.
-// It answers every request with the same page, which is all a fixture needs. Give it a
-// route table when a test needs two pages. A request's body is read before the answer, so a
-// form posted to it loads the page again rather than a reset connection.
+// KNOWN CEILING: one connection at a time, no keep-alive, no MIME table. `init(html:)`
+// answers every request with the same page, which is all most fixtures need; `init(page:)`
+// picks the page by the request's path, for a test that needs two. A request's body is read
+// before the answer, so a form posted to it loads the page again rather than a reset
+// connection.
 nonisolated final class LocalPageServer: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var thread: Thread?
-    private let body: Data
+    private let page: @Sendable (_ path: String) -> String
+    private let pathsLock = NSLock()
+    private var paths: [String] = []
     private(set) var port: Int = 0
 
     var url: String { "http://127.0.0.1:\(port)/" }
 
     init(html: String) {
-        self.body = Data(html.utf8)
+        self.page = { _ in html }
+    }
+
+    /// Answers each request with `page(path)`: the request's path, query included. It runs on
+    /// the server's thread, once per request, before the answer is sent.
+    init(page: @escaping @Sendable (_ path: String) -> String) {
+        self.page = page
+    }
+
+    /// The path, query included, of every request answered so far, in the order they came.
+    var requestedPaths: [String] {
+        pathsLock.lock()
+        defer { pathsLock.unlock() }
+        return paths
     }
 
     func start() throws {
@@ -72,13 +88,17 @@ nonisolated final class LocalPageServer: @unchecked Sendable {
     }
 
     private func serve() {
-        var header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-        header += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        let response = Data(header.utf8) + body
         while listenFD >= 0 {
             let client = accept(listenFD, nil, nil)
             if client < 0 { return }              // the listener was closed: we are done
-            drainRequest(client)
+            let path = drainRequest(client) ?? "/"
+            pathsLock.lock()
+            paths.append(path)
+            pathsLock.unlock()
+            let body = Data(page(path).utf8)
+            var header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+            header += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+            let response = Data(header.utf8) + body
             response.withUnsafeBytes { buffer in
                 var sent = 0
                 while sent < buffer.count {
@@ -92,7 +112,8 @@ nonisolated final class LocalPageServer: @unchecked Sendable {
     }
 
     /// Reads the headers to the blank line, then `Content-Length` more bytes, and discards them.
-    private func drainRequest(_ client: Int32) {
+    /// Returns the path the request line asked for, or nil when the client sent no headers.
+    private func drainRequest(_ client: Int32) -> String? {
         var raw = Data()
         var scratch = [UInt8](repeating: 0, count: 4096)
         func readMore() -> Int {
@@ -101,13 +122,18 @@ nonisolated final class LocalPageServer: @unchecked Sendable {
             return got
         }
         let separator = Data("\r\n\r\n".utf8)
-        while raw.range(of: separator) == nil { guard readMore() > 0 else { return } }
+        while raw.range(of: separator) == nil { guard readMore() > 0 else { return nil } }
         let headEnd = raw.range(of: separator)!
-        let length = String(decoding: raw[..<headEnd.lowerBound], as: UTF8.self)
+        let headLines = String(decoding: raw[..<headEnd.lowerBound], as: UTF8.self)
             .components(separatedBy: "\r\n")
+        // "GET /path?query HTTP/1.1"
+        let requestLine = headLines.first?.split(separator: " ") ?? []
+        let path = requestLine.count > 1 ? String(requestLine[1]) : "/"
+        let length = headLines
             .first { $0.lowercased().hasPrefix("content-length:") }
             .flatMap { Int($0.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) } ?? 0
-        while raw.count - headEnd.upperBound < length { guard readMore() > 0 else { return } }
+        while raw.count - headEnd.upperBound < length { guard readMore() > 0 else { return path } }
+        return path
     }
 
     enum Failure: Error { case socket(Int32), bind(Int32) }

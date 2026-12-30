@@ -101,13 +101,15 @@ struct MCPProtocolTests {
 
     // MARK: - tools/list
 
-    @Test func toolsListIsTheNinePageToolsWithSchemasAndAnnotations() async throws {
+    /// The nine page tools and, with page outlines on as they are by default, the two snapshot
+    /// tools an outline points to (`MCPPageOutlineTests` for the switch).
+    @Test func toolsListIsThePageToolsWithSchemasAndAnnotations() async throws {
         let run = try await mcp([#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#])
         let tools = try #require(run.result(id: 2)?["tools"] as? [[String: Any]])
         let names = tools.compactMap { $0["name"] as? String }
         #expect(names.sorted() == [
-            "get_text", "manage_tabs", "page_click", "page_navigate",
-            "page_press_keys", "page_select", "page_type", "page_upload", "page_wait_for",
+            "get_text", "manage_tabs", "page_click", "page_grep", "page_navigate",
+            "page_press_keys", "page_read", "page_select", "page_type", "page_upload", "page_wait_for",
         ])
         for tool in tools {
             let name = tool["name"] as? String ?? "?"
@@ -122,11 +124,11 @@ struct MCPProtocolTests {
             #expect(annotations["destructiveHint"] as? Bool == !readOnly, "\(name) hints disagree")
             #expect(annotations["openWorldHint"] as? Bool == true, "\(name) is not open-world")
         }
-        // The two pure readers. `manage_tabs` is NOT one of them even though its `list`
+        // The pure readers. `manage_tabs` is NOT one of them even though its `list`
         // and `read` actions only observe: the hint is per TOOL, and the same tool opens
         // and closes tabs.
         let readOnly = tools.filter { (($0["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool) == true }
-        #expect(readOnly.compactMap { $0["name"] as? String }.sorted() == ["get_text", "page_wait_for"])
+        #expect(readOnly.compactMap { $0["name"] as? String }.sorted() == ["get_text", "page_grep", "page_read", "page_wait_for"])
     }
 
     /// Listing tools must not build a browser. A host that starts this server at boot and

@@ -5,6 +5,63 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- A page too long to read whole (over `ALOHAJET_PAGE_OUTLINE_MIN_TOKENS`, 3,000 tokens by
+  default) can read as an outline of its sections and tables plus its first lines, and two
+  tools search and read the rest: `page_grep` and `page_read`
+  (`AgentWebExtractionOptions.pageOutline`). `alohajet mcp` turns it on and lists the two
+  tools unless `ALOHAJET_PAGE_OUTLINE` is `0`, `false`, `off` or `no` (any case); one-shot
+  commands keep whole pages.
+- A `<pre>` can read as one fenced code block, its lines as the page shows them, each control
+  in it keeping its `{aloha-id}` marker in its line (`AgentWebExtractionOptions.codeBlocks`,
+  on in `enriched`).
+
+### Fixed
+
+- `manage_tabs open` and `read`, and `page_grep` and `page_read` when they read the page again,
+  of a page that navigates while it is read (its own redirect, or the browser reloading the tab
+  right after it loaded) wait for the tab to settle and read it once more, instead of returning
+  no page, only `(Interactive markdown empty: … "Inspected target navigated or closed")`. The
+  address the tab landed on passes the read gate first: a local file, another non-web address
+  or a blank tab is not read, and the result says why. A read that fails for another reason, or
+  races twice, returns as before.
+- Words a page read used to drop now print once, in their place: inline `<code>` in a table
+  cell, a list item, a field's label, a heading, a term and a caption; the inner words of a
+  link or a button (`<a>Read <b>more</b> here</a>`, `<a>the <code>fetch</code> API</a>`); the
+  text of a paragraph, a heading or a term beside a link or an inline element (`<p>See <a>the
+  docs</a></p>` read only the link); and the words of a `<label>` around a list box, around
+  a button with text or a name of its own, or around one the page disabled or hid
+  (`aria-hidden`).
+- The words of a table cell or a list item print once, in its row or its line: the texts
+  beside inline code or any inline element in it (`<li>Use <code>x</code> here</li>`,
+  `<td>a <b>bold</b> word</td>`, `<td>By <user-name>octo</user-name></td>`) no longer print
+  again on lines of their own below it, nor do the paragraphs in it (`<li><p>Only</p></li>`
+  read "- Only", then "Only"). A cell or an item that holds a link or a control beside its
+  words still prints its texts, its paragraphs and its terms around it below its line, where
+  they say where each link goes: an index's `<li><dl><dt>Date</dt><dd><a>6.6.1</a></dd>…`
+  prints "Date" right above its link. So does one whose words stand between lists or tables
+  that hold links: `<td><p>Linux:</p><ul>…</ul><p>Windows:</p><ul>…</ul></td>` prints
+  "Linux:" right above its list. So does one with a list of links before a term or a
+  paragraph of plain text, or after its words when something else in it prints a line of its
+  own, such as a list of text, an image, a heading or a code block: `<td><p>Notes:</p><ul>
+  <li>fixed</li></ul><p>Get:</p><ul><li><a>dmg</a></li></ul></td>` prints "Get:" right
+  above its links. A control that shows no words before or after its words (a task list's
+  checkbox, a toggle, a link of an icon) does not count, nor does a list of links after
+  paragraphs of text alone.
+  Punctuation the page sets against a word takes no space beside it ("light or dark.", not
+  "light or dark ."; "(x)", not "( x )"), in a cell or an item whose text is one link too,
+  and a bracket that opens takes no space after it in a heading or a paragraph ("Head
+  (x).", not "Head ( x)."). A `<label>` beside or around its box keeps its inline code in
+  its own line, and a label whose field's name says its words reads them in the line around
+  it beside its inline code (`<p><label for>Path <code>p</code></label> <input></p>` read
+  "p" alone before the field). An inline element marked current in a cell or an item
+  (`<li>Step <span aria-current="step">two</span> now</li>`) keeps its marker in that line,
+  after its words, and a `<label>` that no field's line names (`<label for>Button
+  <code>cfg</code></label>` beside its button) keeps its words beside its inline code.
+
 ## [0.4.4] - 2026-09-20
 
 ### Added

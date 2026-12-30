@@ -14,10 +14,24 @@ public struct InteractMarkdownResult: Sendable {
     public var markdown: String
     public var screenshot: String?
     public var diagnostics: Diagnostics
-    public init(markdown: String, screenshot: String?, diagnostics: Diagnostics) {
+    /// The whole page before any observation cap and without the form-field trailer: the text a
+    /// line-numbered snapshot is built from. `markdown` is what the model is shown; this is what
+    /// the page holds. Empty when the conformer does not produce it, in which case `markdown` is
+    /// the only text there is.
+    public var snapshotMarkdown: String
+    /// The form-field trailer alone, exactly as appended to `markdown`, or empty when the page
+    /// has none. Carried apart so a caller that shows something other than `markdown` can mark
+    /// the fields against what it actually shows.
+    public var formFieldTrailer: String
+    public init(
+        markdown: String, screenshot: String?, diagnostics: Diagnostics,
+        snapshotMarkdown: String = "", formFieldTrailer: String = ""
+    ) {
         self.markdown = markdown
         self.screenshot = screenshot
         self.diagnostics = diagnostics
+        self.snapshotMarkdown = snapshotMarkdown
+        self.formFieldTrailer = formFieldTrailer
     }
 }
 
